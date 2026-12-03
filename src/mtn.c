@@ -43,6 +43,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <stdio.h>
@@ -102,6 +103,13 @@
 #endif
 #ifndef MAX
 #define MAX(a,b) ((a)<(b)?(b):(a))
+#endif
+
+/* let the compiler check printf-style format strings of our own helpers */
+#if defined(__GNUC__)
+    #define MTN_PRINTF(fmt_idx, first_arg) __attribute__((format(printf, fmt_idx, first_arg)))
+#else
+    #define MTN_PRINTF(fmt_idx, first_arg)
 #endif
 
 // newline character for info file
@@ -319,7 +327,7 @@ int gb__tonemap = 0;
 
 /* more global variables */
 char *gb_argv0 = NULL;
-char *gb_version = "3.5.0";
+char *gb_version = "4.0.0";
 time_t gb_st_start = 0; // start time of program
 char **movie_ext = NULL;
 
@@ -392,21 +400,34 @@ void dealloc(void *ptr)
         free(ptr);
 }
 
+/*
+ * Replace the content of *s with the formatted string; *s is (re)allocated
+ * as needed. buffsize is the current capacity of *s (0 if *s is NULL).
+ * Returns the length of the formatted string, or -1 if out of memory.
+ */
+MTN_PRINTF(3, 0)
 int vsprintf_realloc(char **s, int buffsize, const char *format, va_list args)
 {
     va_list args_copy;
     va_copy(args_copy, args);
-
     int rc = vsnprintf(NULL, 0, format, args_copy);
+    va_end(args_copy);
 
-    if(rc >= buffsize)
+    if(rc < 0)
+        return -1;
+
+    if(rc >= buffsize || *s == NULL)
     {
-        buffsize = rc + sizeof(char);
-        *s = (char*)realloc(*s, buffsize);
+        char *tmp = (char*)realloc(*s, (size_t)rc + 1);
+        if(tmp == NULL)
+            return -1;
+        *s = tmp;
+        buffsize = rc + 1;
     }
     return vsnprintf(*s, buffsize, format, args);
 }
 
+MTN_PRINTF(3, 4)
 int sprintf_realloc(char **buffer, int b_len, const char *format, ...)
 {
 	va_list args;
@@ -419,22 +440,33 @@ int sprintf_realloc(char **buffer, int b_len, const char *format, ...)
 	return ret;
 }
 
-char* vstrcat_realloc(char **buffer, char *format,  va_list args)
+/*
+ * Append the formatted string to *buffer (which may be NULL = empty).
+ * Returns *buffer, or NULL if out of memory (*buffer is then left unchanged).
+ */
+MTN_PRINTF(2, 0)
+char* vstrcat_realloc(char **buffer, const char *format, va_list args)
 {
-    char *newbuff = NULL;
-    vsprintf_realloc(&newbuff, 0, format, args);
+    va_list args_copy;
+    va_copy(args_copy, args);
+    int add = vsnprintf(NULL, 0, format, args_copy);
+    va_end(args_copy);
 
-    int buflen2 = strlen(newbuff);
-    int buflen1 = 0;
-    if(*buffer)
-        buflen1 = strlen(*buffer);
+    if(add < 0)
+        return NULL;
 
-    *buffer = (char*)realloc(*buffer,(buflen1 + buflen2 + 1) * sizeof(char));
+    size_t len = *buffer ? strlen(*buffer) : 0;
+    char *tmp = (char*)realloc(*buffer, len + (size_t)add + 1);
+    if(tmp == NULL)
+        return NULL;
 
-    return strcat(*buffer, newbuff);
+    *buffer = tmp;
+    vsnprintf(tmp + len, (size_t)add + 1, format, args);
+    return tmp;
 }
 
-char* strcat_realloc(char **buffer, char *format, ...)
+MTN_PRINTF(2, 3)
+char* strcat_realloc(char **buffer, const char *format, ...)
 {
 	va_list args;
 	char* ret;
@@ -448,55 +480,71 @@ char* strcat_realloc(char **buffer, char *format, ...)
 
 
 /* strrstr not in mingw
-*/
-char *strlaststr (char *haystack, char *needle)
+ * returns pointer to the last occurrence of needle in haystack, or NULL
+ */
+char *strlaststr (char *haystack, const char *needle)
 {
     // If needle is an empty string, the function returns haystack. -- from glibc doc
     if (0 == strlen(needle)) {
         return haystack;
     }
 
-    char *start = haystack;
     char *found = NULL;
     char *prev = NULL;
+    char *start = haystack;
     while ((found = strstr(start, needle)) != NULL) {
         prev = found;
-        start++;
+        start = found + 1;
     }
     return prev;
 }
 
 /*
- * returns NULL terminated array of strings
+ * returns NULL terminated array of strings (an empty array for an empty
+ * string); NULL only if out of memory. Leading dots of the items are removed
+ * so that both "mkv,avi" and ".mkv,.avi" work.
  */
-char **strsplit(char *string, const char *delimiter)
+char **strsplit(const char *string, const char *delimiter)
 {
-    char **arr = NULL;
-    char **tmparr = NULL;
+    char **arr = malloc(sizeof(char*));
     int arrcnt = 0;
-
     char *copy = strdup(string);
-    char *tok = strtok(copy, delimiter);
 
+    if (arr == NULL || copy == NULL)
+        goto fail;
+    arr[0] = NULL;
+
+    char *tok = strtok(copy, delimiter);
     while(tok != NULL)
     {
-        ++arrcnt;
-        tmparr = realloc(arr, (arrcnt+1) * sizeof(char*));
-        arr = tmparr;
-        arr[arrcnt-1] = strdup(tok);
+        while(*tok == '.')
+            tok++;
+
+        if(*tok != '\0')
+        {
+            char **tmparr = realloc(arr, (arrcnt+2) * sizeof(char*));
+            if (tmparr == NULL)
+                goto fail;
+            arr = tmparr;
+            arr[arrcnt] = strdup(tok);
+            if (arr[arrcnt] == NULL)
+                goto fail;
+            arr[++arrcnt] = NULL;
+        }
         tok = strtok(NULL, delimiter);
     }
 
-    arr[arrcnt] = NULL;
     free(copy);
     return arr;
-}
 
-char *format_color(rgb_color col)
-{
-    static char buf[7]; // FIXME
-    sprintf(buf, "%02X%02X%02X", col.r, col.g, col.b);
-    return buf; // FIXME
+  fail:
+    free(copy);
+    if (arr) {
+        while (arrcnt > 0)
+            free(arr[--arrcnt]);
+        free(arr);
+    }
+    return NULL;
 }
 
 void format_time(double duration, TIME_STR str, char sep)
@@ -581,38 +629,47 @@ char *format_size_f(int64_t size)
 }
 /*
 return only the file name of the full path
-FIXME: wont work in unix if filename has '\\', e.g. path = "hello \\ world";
+('\\' is a path separator only in windows; in unix it is a valid file name character)
 */
 char *path_2_file(char *path)
 {
-    int len = strlen(path);
-    char *slash = strrchr(path, '/');
+    size_t len = strlen(path);
+    char *last = strrchr(path, '/');
+#ifdef WIN32
     char *backslash = strrchr(path, '\\');
-    if (NULL != slash || NULL != backslash) {
-        char *last = (slash > backslash) ? slash : backslash;
-        if (last - path + 1 < len) { // make sure last char is not '/' or '\\'
-            return last + 1;
-        }
+    if (NULL != backslash && (NULL == last || backslash > last))
+        last = backslash;
+#endif
+    if (NULL != last && (size_t)(last - path) + 1 < len) { // make sure last char is not '/' or '\\'
+        return last + 1;
     }
     return path;
 }
 
 /*
-copy n strings to dst
+concatenate n strings into dst, which has room for dst_size bytes
 ... must be char *
-dst must be large enough
+returns dst, or NULL if the result doesn't fit (dst is then an empty string)
 */
-char *strcpy_va(char *dst, int n, ...)
+char *strcpy_va(char *dst, size_t dst_size, int n, ...)
 {
     va_list ap;
-    int pos = 0;
-    dst[pos] = '\0';
-    va_start(ap, n);
+    size_t pos = 0;
     int i;
+
+    dst[0] = '\0';
+    va_start(ap, n);
     for (i=0; i < n; i++) {
-        char *s = va_arg(ap, char *);
+        const char *s = va_arg(ap, const char *);
         assert(NULL != s);
-        strcat(dst, s);
+        size_t l = strlen(s);
+        if (l >= dst_size - pos) {
+            dst[0] = '\0';
+            va_end(ap);
+            return NULL;
+        }
+        memcpy(dst + pos, s, l + 1);
+        pos += l;
     }
     va_end(ap);
     return dst;
@@ -746,9 +803,29 @@ gdImagePtr crop_image(gdImagePtr ip, int new_width, int new_height)
 
 void dump_used_font(gdFTStringExtra *flags)
 {
-	av_log(NULL, AV_LOG_VERBOSE, "Using font: \"%s\"\n", flags->fontpath);
+	if(flags->fontpath)
+		av_log(NULL, AV_LOG_VERBOSE, "Using font: \"%s\"\n", flags->fontpath);
 	free(flags->fontpath);
 	flags->fontpath=NULL;
+}
+
+/*
+fopen() for utf-8 encoded file names (in windows the name is converted to wide characters)
+*/
+FILE *fopen_utf8(const char *filename, const char *mode)
+{
+#if defined(WIN32) && defined(_UNICODE)
+    wchar_t filename_w[FILENAME_MAX];
+    wchar_t mode_w[8];
+    if (0 == UTF8_2_WC(filename_w, filename, FILENAME_MAX) ||
+        0 == UTF8_2_WC(mode_w, mode, 8)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return _wfopen(filename_w, mode_w);
+#else
+    return fopen(filename, mode);
+#endif
 }
 
 /*
@@ -888,52 +965,62 @@ return 0 if image is saved
 */
 int save_image(gdImagePtr ip, char *outname)
 {
-#if defined(WIN32) && defined(_UNICODE)
-    wchar_t outname_w[FILENAME_MAX];
-    UTF8_2_WC(outname_w, outname, FILENAME_MAX);
-#else
-    char *outname_w = outname;
-#endif
+    enum { FMT_JPG, FMT_PNG, FMT_WEBP, FMT_AVIF } format = FMT_JPG;
+    const char* image_extension = strrchr(outname, '.');
 
-    FILE *fp = _tfopen(outname_w, _TEXT("wb"));
-    if (fp != NULL) {
+    if(image_extension && strcasecmp(image_extension, IMAGE_EXTENSION_PNG) == 0)
+        format = FMT_PNG;
+    else if(image_extension && strcasecmp(image_extension, IMAGE_EXTENSION_WEBP) == 0)
+        format = FMT_WEBP;
+    else if(image_extension && strcasecmp(image_extension, IMAGE_EXTENSION_AVIF) == 0)
+        format = FMT_AVIF;
 
-        char* image_extension = strrchr(outname, '.');
-
-		if(image_extension && strcasecmp(image_extension, IMAGE_EXTENSION_PNG) == 0 )
-			gdImagePng(ip, fp);
-		else
-			if(image_extension && strcasecmp(image_extension, IMAGE_EXTENSION_WEBP) == 0 )
-#ifdef MTN_WITH_WEBP
-                /* saveAlphaFlag ignored, see https://github.com/libgd/libgd/issues/854 */
-                gdImageWebp(ip, fp);
-#else
-		{	av_log(NULL, AV_LOG_ERROR, "MTN not built with WebP support!\n");
-			return -1;
-		}
-#endif
-			else
-				if(image_extension && strcasecmp(image_extension, IMAGE_EXTENSION_AVIF) == 0 )
-#ifdef MTN_WITH_AVIF
-                    /* saveAlphaFlag ignored, see https://github.com/libgd/libgd/issues/854 */
-                    gdImageAvif(ip, fp);
-#else
-		{
-			av_log(NULL, AV_LOG_ERROR, "MTN not built with avif support!\n");
-			return -1;
-		}
-#endif
-				else
-					gdImageJpeg (ip, fp, gb_j_quality);
-
-        if(fclose(fp) == 0)
-            return 0;
-        else
-            av_log(NULL, AV_LOG_ERROR, "\n%s: closing output image '%s' failed: %s\n", gb_argv0, outname, strerror(errno));
+    // check the format before creating the file, so no empty file is left behind
+#ifndef MTN_WITH_WEBP
+    if(format == FMT_WEBP) {
+        av_log(NULL, AV_LOG_ERROR, "MTN not built with WebP support!\n");
+        return -1;
     }
-    else
-        av_log(NULL, AV_LOG_ERROR, "\n%s: creating output image '%s' failed: %s\n", gb_argv0, outname, strerror(errno));
+#endif
+#ifndef MTN_WITH_AVIF
+    if(format == FMT_AVIF) {
+        av_log(NULL, AV_LOG_ERROR, "MTN not built with avif support!\n");
+        return -1;
+    }
+#endif
 
+    FILE *fp = fopen_utf8(outname, "wb");
+    if (fp == NULL) {
+        av_log(NULL, AV_LOG_ERROR, "\n%s: creating output image '%s' failed: %s\n", gb_argv0, outname, strerror(errno));
+        return -1;
+    }
+
+    switch(format)
+    {
+    case FMT_PNG:
+        gdImagePng(ip, fp);
+        break;
+#ifdef MTN_WITH_WEBP
+    case FMT_WEBP:
+        /* saveAlphaFlag ignored, see https://github.com/libgd/libgd/issues/854 */
+        gdImageWebp(ip, fp);
+        break;
+#endif
+#ifdef MTN_WITH_AVIF
+    case FMT_AVIF:
+        /* saveAlphaFlag ignored, see https://github.com/libgd/libgd/issues/854 */
+        gdImageAvif(ip, fp);
+        break;
+#endif
+    default:
+        gdImageJpeg(ip, fp, gb_j_quality);
+        break;
+    }
+
+    if(fclose(fp) == 0)
+        return 0;
+
+    av_log(NULL, AV_LOG_ERROR, "\n%s: closing output image '%s' failed: %s\n", gb_argv0, outname, strerror(errno));
     return -1;
 }
 /*
@@ -973,28 +1060,43 @@ void thumb_new(thumbnail *ptn)
 
     // dynamic
     ptn->ppts = NULL;
+    ptn->filenamebase = NULL;
 }
 
+void sprite_destroy(pSprite s);
+
+/*
+ * max_size: max. width and height of the sprite image in pixels (-w)
+ * shot_width, shot_height: size of a single shot
+ * returns NULL if failed
+ */
 pSprite sprite_create(int max_size, int shot_width, int shot_height, thumbnail tn)
 {
-    pSprite s = malloc(sizeof(Sprite));
+    pSprite s = calloc(1, sizeof(Sprite));
+    if(s == NULL)
+        return NULL;
+
+    if(max_size <= 0)       // -w 0 means "no limit" for the grid; use the default for sprites
+        max_size = GB_W_WIDTH;
+
     s->tn = tn;
-    s->nr_of_shots   = 0;
-    s->curr_file_idx = 0;
-    s->last_shot_pts = 0;
     s->w        = shot_width;
     s->h        = shot_height;
-    s->columns  = (int)(max_size/s->w);
-    s->rows     = (int)(max_size/s->h);
-    s->vtt_content = NULL;
+    s->columns  = MAX(1, max_size/MAX(s->w, 1));
+    s->rows     = MAX(1, max_size/MAX(s->h, 1));
 
     char *fname = path_2_file(s->tn.filenamebase);
-    s->filenamebase = (char*)malloc(sizeof(char) * (strlen(fname) + 1));
-    strcpy(s->filenamebase, fname);
+    s->filenamebase = strdup(fname);
 
     sprintf_realloc(&s->vtt_content, 0, "WEBVTT\n\nNOTE This file has been generated by Movie Thumbnailer\nhttps://gitlab.com/movie_thumbnailer/mtn/-/wikis");
 
     s->ip = gdImageCreateTrueColor(s->columns*shot_width, s->rows*shot_height);
+
+    if(s->filenamebase == NULL || s->vtt_content == NULL || s->ip == NULL)
+    {
+        sprite_destroy(s);
+        return NULL;
+    }
 
     return s;
 }
@@ -1009,10 +1111,14 @@ void sprite_fit(pSprite s)
         if(cols > 0)
             rows++;
 
-        int width =  (rows>0? s->columns : cols) * s->w;
+        // only the first row can be incomplete
+        int width =  (rows > 1 ? s->columns : s->nr_of_shots) * s->w;
         int height = rows * s->h;
 
         gdImagePtr reduced_ip = gdImageCreateTrueColor(width, height);
+        if(reduced_ip == NULL)
+            return;     // keep the big image
+
         gdImageCopy(reduced_ip, s->ip,
             0, 0,
             0, 0, width, height);
@@ -1026,18 +1132,18 @@ void sprite_flush(pSprite s)
     if(s == NULL)
         return;
 
-    if(s->nr_of_shots > 0)
+    if(s->nr_of_shots > 0 && s->ip != NULL)
     {
         sprite_fit(s);
 
-        int buflen = snprintf(NULL, 0, "%s_vtt_%d%s", s->tn.filenamebase, s->curr_file_idx, gb_o_suffix) + sizeof(char);
-        char *outname = (char*)malloc(buflen);
-        snprintf(outname, buflen, "%s_vtt_%d%s", s->tn.filenamebase, s->curr_file_idx, gb_o_suffix);
-        save_image(s->ip, outname);
+        char *outname = NULL;
+        sprintf_realloc(&outname, 0, "%s_vtt_%d%s", s->tn.filenamebase, s->curr_file_idx, gb_o_suffix);
+        if(outname == NULL || save_image(s->ip, outname) != 0)
+            av_log(NULL, AV_LOG_ERROR, "  saving sprite image %d failed\n", s->curr_file_idx);
         free(outname);
 
         gdImageDestroy(s->ip);
-        s->ip = gdImageCreateTrueColor(s->columns*s->w, s->rows*s->h);
+        s->ip = gdImageCreateTrueColor(s->columns*s->w, s->rows*s->h);  // NULL if out of memory; checked in sprite_add_shot
 
         dealloc(s->curr_filename);
         s->curr_filename = NULL;
@@ -1048,6 +1154,9 @@ void sprite_flush(pSprite s)
 
 void sprite_add_shot(pSprite s, gdImagePtr ip, int64_t pts)
 {
+    if(s->ip == NULL)
+        return;
+
     int very_first_shot = (s->nr_of_shots==0 && s->curr_file_idx==0)? 1 : 0;
 
     int rows_used = s->nr_of_shots/s->columns;
@@ -1096,33 +1205,32 @@ int sprite_export_vtt(pSprite s)
     if(s == NULL)
         return 0;
 
-    char outname[FILENAME_MAX];
-    sprintf(outname, "%s.vtt", s->tn.filenamebase);
+    int ret = -1;
+    char *outname = NULL;
+    sprintf_realloc(&outname, 0, "%s.vtt", s->tn.filenamebase);
+    if(outname == NULL)
+        return -1;
 
-#if defined(WIN32) && defined(_UNICODE)
-    wchar_t outname_w[FILENAME_MAX];
-    UTF8_2_WC(outname_w, outname, FILENAME_MAX);
-#else
-    char *outname_w = outname;
-#endif
-
-    FILE *fp = _tfopen(outname_w, _TEXT("wb"));
+    FILE *fp = fopen_utf8(outname, "wb");
     if (fp != NULL) {
+        size_t len = strlen(s->vtt_content);
+        ret = 0;
 
-        if(fwrite(s->vtt_content, sizeof(char), strlen(s->vtt_content), fp) <= 0)
-            av_log(NULL, AV_LOG_ERROR, "\n%s: error writting to file '%s': %s\n", gb_argv0, outname_w, strerror(errno));
+        if(fwrite(s->vtt_content, sizeof(char), len, fp) != len) {
+            av_log(NULL, AV_LOG_ERROR, "\n%s: error writting to file '%s': %s\n", gb_argv0, outname, strerror(errno));
+            ret = -1;
+        }
 
-        if(fclose(fp) == 0)
-            return 0;
-        else
-            av_log(NULL, AV_LOG_ERROR, "\n%s: closing output file '%s' failed: %s\n", gb_argv0, outname_w, strerror(errno));
-
-        return 0;
+        if(fclose(fp) != 0) {
+            av_log(NULL, AV_LOG_ERROR, "\n%s: closing output file '%s' failed: %s\n", gb_argv0, outname, strerror(errno));
+            ret = -1;
+        }
     }
     else
-        av_log(NULL, AV_LOG_ERROR, "\n%s: creating output file '%s' failed: %s\n", gb_argv0, outname_w, strerror(errno));
+        av_log(NULL, AV_LOG_ERROR, "\n%s: creating output file '%s' failed: %s\n", gb_argv0, outname, strerror(errno));
 
-    return -1;
+    free(outname);
+    return ret;
 }
 
 void sprite_destroy(pSprite s)
@@ -1131,9 +1239,10 @@ void sprite_destroy(pSprite s)
     {
         dealloc(s->vtt_content);
         dealloc(s->filenamebase);
-        gdImageDestroy(s->ip);
+        dealloc(s->curr_filename);
+        if(s->ip)
+            gdImageDestroy(s->ip);
         free(s);
-        s = NULL;
     }
 }
 
@@ -1143,8 +1252,7 @@ return -1 if failed
 */
 int thumb_alloc_dynamic(thumbnail *ptn)
 {
-    ptn->ppts = malloc(ptn->column * ptn->row * sizeof(*(ptn->ppts)));
-    ptn->filenamebase = NULL;
+    ptn->ppts = malloc((size_t)ptn->column * ptn->row * sizeof(*(ptn->ppts)));
 
     if (NULL == ptn->ppts) {
         return -1;
@@ -1394,6 +1502,8 @@ gdImagePtr detect_edge(AVFrame *pFrame, const thumbnail* const tn, float *edge, 
     return ip;
 }
 
+static void sws_set_frame_colorspace(struct SwsContext *ctx, const AVFrame *frame);
+
 int
 save_AVFrame(
     const AVFrame* const pFrame,
@@ -1433,8 +1543,12 @@ save_AVFrame(
         goto cleanup;
     }
 
-    sws_scale(pSwsCtx, (const uint8_t* const*)pFrame->data, pFrame->linesize, 0, src_height,
-        pFrameRGB->data, pFrameRGB->linesize);
+    sws_set_frame_colorspace(pSwsCtx, pFrame);
+    if (sws_scale(pSwsCtx, (const uint8_t* const*)pFrame->data, pFrame->linesize, 0, src_height,
+        pFrameRGB->data, pFrameRGB->linesize) <= 0) {
+        av_log(NULL, AV_LOG_ERROR, "  sws_scale failed\n");
+        goto cleanup;
+    }
     ip = gdImageCreateTrueColor(dst_width, dst_height);
     if (NULL == ip) {
         av_log(NULL, AV_LOG_ERROR, "  gdImageCreateTrueColor failed: width %d, height %d\n", dst_width, dst_height);
@@ -1455,10 +1569,8 @@ cleanup:
         gdImageDestroy(ip);
     if (NULL != pSwsCtx)
         sws_freeContext(pSwsCtx);
-    if (NULL != rgb_buffer)
-        av_free(rgb_buffer);
-    if (NULL != pFrameRGB)
-        av_free(pFrameRGB);
+    av_frame_free(&pFrameRGB);
+    av_free(rgb_buffer);
 
     return result;
 }
@@ -1526,7 +1638,11 @@ void dump_index_entries(AVStream * p)
 */
 
 //based on dump.c: static void dump_sidedata(void *ctx, AVStream *st, const char *indent)
-double get_stream_rotation(AVStream *st)
+/*
+ * returns the rotation (in degrees) that has to be applied to the decoded picture
+ * to display it correctly; one of 0, 90, -90, 180 (anything else is reported and ignored)
+ */
+int get_stream_rotation(AVStream *st)
 {
     double rotation = 0.0;
 
@@ -1545,14 +1661,31 @@ double get_stream_rotation(AVStream *st)
         {
             AVPacketSideData sd = _src_sd[i];
 
-            if(sd.type == AV_PKT_DATA_DISPLAYMATRIX) {
+            if(sd.type == AV_PKT_DATA_DISPLAYMATRIX && sd.size >= 9 * sizeof(int32_t)) {
                 rotation = av_display_rotation_get((int32_t *)sd.data);
                 break;
             }
         }
     }
 
-    return rotation;
+    if (isnan(rotation))
+        return 0;
+
+    // the matrix gives e.g. 89.99999 instead of 90, so round before comparing
+    long angle = lround(rotation) % 360;
+    if (angle < 0)
+        angle += 360;           // 0..359
+
+    switch (angle)
+    {
+    case 0:   return 0;
+    case 90:  return 90;
+    case 180: return 180;
+    case 270: return -90;
+    default:
+        av_log(NULL, AV_LOG_WARNING, "  unsupported rotation of %.1f degrees; ignoring%s", rotation, NEWLINE);
+        return 0;
+    }
 }
 
 void dump_stream(AVStream * p)
@@ -1633,13 +1766,13 @@ AVCodecContext* get_codecContext_from_codecParams(AVCodecParameters* pCodecPar)
 
 /*
 modified from libavformat's dump_format
+appends the description of all streams of the given type to *buf
 */
-void get_stream_info_type(AVFormatContext *ic, enum AVMediaType type, char *buf, AVRational sample_aspect_ratio)
+void get_stream_info_type(AVFormatContext *ic, enum AVMediaType type, char **buf, AVRational sample_aspect_ratio)
 {
-    char sub_buf[1024] = {'\0',}; //FIXME char sub_buf[1024]
+    char *sub_buf = NULL;
     unsigned int i;
-    AVCodecContext *pCodexCtx=NULL;
-    char subtitles_separator[3] = {'\0',};
+    const char *subtitles_separator = "";
     KeyCounter *kc = kc_new();
 
     for(i=0; i<ic->nb_streams; i++) {
@@ -1652,41 +1785,40 @@ void get_stream_info_type(AVFormatContext *ic, enum AVMediaType type, char *buf,
             continue;
         }
 
-        pCodexCtx = get_codecContext_from_codecParams(st->codecpar);
-
         if (AVMEDIA_TYPE_SUBTITLE  == st->codecpar->codec_type) {
             if (language != NULL) {
                 AVDictionaryEntry *subentry_title = av_dict_get(st->metadata, "title", NULL, 0);
                 if(subentry_title && strcasecmp(subentry_title->value, "sub"))
-                    sprintf(sub_buf + strlen(sub_buf), "%s%s (%s)", subtitles_separator, language->value, subentry_title->value);
+                    strcat_realloc(&sub_buf, "%s%s (%s)", subtitles_separator, language->value, subentry_title->value);
                 else
-                    sprintf(sub_buf + strlen(sub_buf), "%s%s", subtitles_separator, language->value);
+                    strcat_realloc(&sub_buf, "%s%s", subtitles_separator, language->value);
 
-                strcpy(subtitles_separator, ", ");
+                subtitles_separator = ", ";
             }
             else
             {
-                const char *codec_name = avcodec_get_name(pCodexCtx->codec_id);
-                kc_inc(kc, codec_name);
+                kc_inc(kc, avcodec_get_name(st->codecpar->codec_id));
             }
             continue;
         }
 
-        strcat(buf, NEWLINE);
-
-        if (gb_v_verbose > 0) {
-            sprintf(buf + strlen(buf), "Stream %d", i);
-            if (flags & AVFMT_SHOW_IDS) {
-                sprintf(buf + strlen(buf), "[0x%x]", st->id);
-            }
-            /*
-            int g = ff_gcd(st->time_base.num, st->time_base.den);
-            sprintf(buf + strlen(buf), ", %d/%d", st->time_base.num/g, st->time_base.den/g);
-            */
-            sprintf(buf + strlen(buf), ": ");
+        AVCodecContext *pCodecCtx = get_codecContext_from_codecParams(st->codecpar);
+        if (pCodecCtx == NULL) {
+            continue;
         }
 
-        avcodec_string(codec_buf, sizeof(codec_buf), pCodexCtx, 0);
+        strcat_realloc(buf, "%s", NEWLINE);
+
+        if (gb_v_verbose > 0) {
+            strcat_realloc(buf, "Stream %u", i);
+            if (flags & AVFMT_SHOW_IDS) {
+                strcat_realloc(buf, "[0x%x]", st->id);
+            }
+            strcat_realloc(buf, ": ");
+        }
+
+        avcodec_string(codec_buf, sizeof(codec_buf), pCodecCtx, 0);
+        avcodec_free_context(&pCodecCtx);
 
 /* re-enable SAR & DAR
         // remove [SAR DAR] from string, it's not very useful.
@@ -1699,29 +1831,27 @@ void get_stream_info_type(AVFormatContext *ic, enum AVMediaType type, char *buf,
             *begin = '\0';
         }
 */
-        strcat(buf, codec_buf);
+        strcat_realloc(buf, "%s", codec_buf);
 
         /* if bitrate is missing, try to search elsewhere */
         if((AVMEDIA_TYPE_AUDIO  == st->codecpar->codec_type || AVMEDIA_TYPE_VIDEO  == st->codecpar->codec_type )
         &&  st->codecpar->bit_rate <= 0)
         {
-            char bitratebuff[100];
             long metadata_bitrate = get_bitrate_from_metadata(st->metadata);
 
             if(metadata_bitrate > 0)
             {
                 char *formated_bitrate_size = format_size_f(metadata_bitrate);
-                snprintf(bitratebuff, sizeof(bitratebuff),", %s/s", formated_bitrate_size);
-                strcat(buf, bitratebuff);
+                strcat_realloc(buf, ", %s/s", formated_bitrate_size);
                 free(formated_bitrate_size);
             }
         }
 
         if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ){
             if (st->r_frame_rate.den && st->r_frame_rate.num)
-                sprintf(buf + strlen(buf), ", %5.2f fps(r)", av_q2d(st->r_frame_rate));
+                strcat_realloc(buf, ", %5.2f fps(r)", av_q2d(st->r_frame_rate));
             else
-                sprintf(buf + strlen(buf), ", %5.2f fps(c)", 1/av_q2d(st->time_base));
+                strcat_realloc(buf, ", %5.2f fps(c)", 1/av_q2d(st->time_base));
 
             // show aspect ratio
             int scaled_src_width, scaled_src_height;
@@ -1730,52 +1860,52 @@ void get_stream_info_type(AVFormatContext *ic, enum AVMediaType type, char *buf,
                 &scaled_src_width, &scaled_src_height);
 
             if (scaled_src_width != st->codecpar->width || scaled_src_height != st->codecpar->height) {
-                sprintf(buf + strlen(buf), " => %dx%d", scaled_src_width, scaled_src_height);
+                strcat_realloc(buf, " => %dx%d", scaled_src_width, scaled_src_height);
             }
         }
         if (language != NULL) {
-            sprintf(buf + strlen(buf), " (%s)", language->value);
+            strcat_realloc(buf, " (%s)", language->value);
         }
     } //for
 
+    if (kc != NULL)
     {
-        if (0 < strlen(sub_buf) || 0 < kc->count)
-            strcat(buf, "\nSubtitles: ");
+        if (NULL != sub_buf || 0 < kc->count)
+            strcat_realloc(buf, "%sSubtitles: ", NEWLINE);
 
-        if (0 < strlen(sub_buf))
+        if (NULL != sub_buf)
         {
-            strcat(buf, sub_buf);
+            strcat_realloc(buf, "%s", sub_buf);
 
             if(0 < kc->count)
-                strcat(buf, ", ");
+                strcat_realloc(buf, ", ");
         }
 
         {
-            char sep[] = ", ";
             int idx;
 
             for(idx=0; idx < kc->count; idx++) {
                 if(kc->key[idx].count > 1)
-                    sprintf(buf + strlen(buf), "%s%s (%dx) ", idx>=1?sep:"", kc->key[idx].name, kc->key[idx].count);
+                    strcat_realloc(buf, "%s%s (%dx)", idx>=1?", ":"", kc->key[idx].name, kc->key[idx].count);
                 else
-                    sprintf(buf + strlen(buf), "%s%s", idx>=1?sep:"", kc->key[idx].name);
+                    strcat_realloc(buf, "%s%s", idx>=1?", ":"", kc->key[idx].name);
             }
         }
     }
 
-    if(pCodexCtx)
-        avcodec_free_context(&pCodexCtx);
-
+    free(sub_buf);
     kc_destroy(&kc);
 }
 
 
 /*
 modified from libavformat's dump_format
+Returns a newly allocated string with the description of the file (also used for
+all the text at the top of the thumbnail); caller must free it. NULL if out of memory.
 */
-char *get_stream_info(AVFormatContext *ic, char *url, int strip_path, AVRational __attribute__((unused)) sample_aspect_ratio)
+char *get_stream_info(AVFormatContext *ic, char *url, int strip_path, AVRational sample_aspect_ratio)
 {
-    static char buf[4096]; // FIXME: this is also used for all text at the top
+    char *buf = NULL;
     int duration = -1;
 
     char *file_name = url;
@@ -1783,18 +1913,20 @@ char *get_stream_info(AVFormatContext *ic, char *url, int strip_path, AVRational
         file_name = path_2_file(url);
     }
 
-    int64_t file_size = avio_size(ic->pb);
+    int64_t file_size = avio_size(ic->pb);      // negative if unknown
 
-    sprintf(buf, "File: %s", file_name);
+    strcat_realloc(&buf, "File: %s", file_name);
     /* file format
-    sprintf(buf + strlen(buf), " (%s)", ic->iformat->name);*/
+    strcat_realloc(&buf, " (%s)", ic->iformat->name);*/
 
-    if(gb_H_human_filesize)
+    if(file_size < 0)
+        strcat_realloc(&buf, "%sSize: N/A", NEWLINE);
+    else if(gb_H_human_filesize)
         /* File size only in MiB, GiB, ... */
-        sprintf(buf + strlen(buf), "%sSize: %s", NEWLINE, format_size(file_size));
+        strcat_realloc(&buf, "%sSize: %s", NEWLINE, format_size(file_size));
     else
         /* File size i bytes and MiB */
-        sprintf(buf + strlen(buf), "%sSize: %"PRId64" bytes (%s)", NEWLINE, file_size, format_size(file_size));
+        strcat_realloc(&buf, "%sSize: %"PRId64" bytes (%s)", NEWLINE, file_size, format_size(file_size));
 
 
     if (ic->duration != AV_NOPTS_VALUE) {
@@ -1804,18 +1936,10 @@ char *get_stream_info(AVFormatContext *ic, char *url, int strip_path, AVRational
         secs %= 60;
         hours = mins / 60;
         mins %= 60;
-        sprintf(buf + strlen(buf), ", duration: %02d:%02d:%02d", hours, mins, secs);
+        strcat_realloc(&buf, ", duration: %02d:%02d:%02d", hours, mins, secs);
     } else {
-        sprintf(buf + strlen(buf), ", duration: N/A");
+        strcat_realloc(&buf, ", duration: N/A");
     }
-    /*
-    if (ic->start_time != AV_NOPTS_VALUE) {
-        int secs, us;
-        secs = ic->start_time / AV_TIME_BASE;
-        us = ic->start_time % AV_TIME_BASE;
-        sprintf(buf + strlen(buf), ", start: %d.%06d", secs, (int)av_rescale(us, 1000000, AV_TIME_BASE));
-    }
-    */
 
     // some formats, eg. flv, dont seem to support bit_rate, so we'll prefer to
     // calculate from duration.
@@ -1823,18 +1947,19 @@ char *get_stream_info(AVFormatContext *ic, char *url, int strip_path, AVRational
 
 
     if (ic->bit_rate) {
-        sprintf(buf + strlen(buf), ", bitrate: %"PRId64" kb/s", ic->bit_rate / 1000);
-    } else if (duration > 0) {
-        sprintf(buf + strlen(buf), ", avg.bitrate: %.0f kb/s", (double) file_size * 8.0 / duration / 1000);
+        strcat_realloc(&buf, ", bitrate: %"PRId64" kb/s", ic->bit_rate / 1000);
+    } else if (duration > 0 && file_size > 0) {
+        strcat_realloc(&buf, ", avg.bitrate: %.0f kb/s", (double) file_size * 8.0 / duration / 1000);
     } else {
-        strcat(buf, ", bitrate: N/A");
+        strcat_realloc(&buf, ", bitrate: N/A");
     }
 
-    get_stream_info_type(ic, AVMEDIA_TYPE_AUDIO,   buf, sample_aspect_ratio);
-    get_stream_info_type(ic, AVMEDIA_TYPE_VIDEO,   buf, sample_aspect_ratio);
-    get_stream_info_type(ic, AVMEDIA_TYPE_SUBTITLE,buf, sample_aspect_ratio);
+    get_stream_info_type(ic, AVMEDIA_TYPE_AUDIO,   &buf, sample_aspect_ratio);
+    get_stream_info_type(ic, AVMEDIA_TYPE_VIDEO,   &buf, sample_aspect_ratio);
+    get_stream_info_type(ic, AVMEDIA_TYPE_SUBTITLE,&buf, sample_aspect_ratio);
 
-    //strfmon(buf + strlen(buf), 100, "strfmon: %!i\n", avio_size(ic->pb));
+    if (buf == NULL)
+        buf = strdup("");
     return buf;
 }
 
@@ -1846,7 +1971,9 @@ void dump_format_context(AVFormatContext *p, int __attribute__((unused)) index, 
     //dump_format(p, index, url, is_output);
 
     // dont show scaling info at this time because we dont have the proper sample_aspect_ratio
-    av_log(NULL, AV_LOG_INFO, "%s%s", get_stream_info(p, url, 0, GB_A_RATIO), NEWLINE);
+    char *info = get_stream_info(p, url, 0, GB_A_RATIO);
+    av_log(NULL, AV_LOG_INFO, "%s%s", info ? info : "", NEWLINE);
+    free(info);
 
     av_log(NULL, AV_LOG_VERBOSE, "start_time av: %"PRId64", duration av: %"PRId64"\n",
         p->start_time, p->duration);
@@ -1895,10 +2022,13 @@ void dump_frame(AVFrame *f)
 double uint8_cmp(uint8_t *pa, uint8_t *pb, uint8_t *pc, int n)
 {
     int i, same = 0;
+    if (n <= 0) {
+        return 0;
+    }
     for (i=0; i<n; i++) {
         int diffab = pa[i] - pb[i];
         int diffac = pa[i] - pc[i];
-        int diffbc = pb[i] - pb[i];
+        int diffbc = pb[i] - pc[i];
 
         if ((diffab > -20) && (diffab < 20) &&
             (diffac > -20) && (diffac < 20) &&
@@ -1928,10 +2058,6 @@ double blank_frame(AVFrame *pFrame, int width, int height)
     return same;
 }
 
-/* global */
-uint64_t gb_video_pkt_pts = AV_NOPTS_VALUE;
-
-
 /**
  * Convert an error code into a text message.
  * @param error Error code to be converted
@@ -1944,60 +2070,13 @@ static const char *get_error_text(const int error)
     return error_buffer;
 }
 
-int get_frame_from_packet(AVCodecContext *pCodecCtx,
-                      AVPacket       *pkt,
-                      AVFrame        *pFrame)
-{
-    int fret;
-
-    /// send packet for decoding
-    fret = avcodec_send_packet(pCodecCtx, pkt);
-
-    // ignore invalid packets and continue
-    if(fret == AVERROR_INVALIDDATA ||
-       fret == -1 /* Operation not permitted */
-    )
-        return AVERROR(EAGAIN);
-
-    if (fret < 0) {
-        av_log(NULL, AV_LOG_ERROR,  "Error sending a packet for decoding - %s\n", get_error_text(fret));
-        exit(EXIT_ERROR);
-    }
-
-    fret = avcodec_receive_frame(pCodecCtx, pFrame);
-
-    if (fret == AVERROR(EAGAIN))
-        return fret;
-
-    if(fret == AVERROR_EOF)
-    {
-        av_log(NULL, AV_LOG_ERROR, "No more frames: recieved AVERROR_EOF\n");
-        return -1;
-    }
-    if (fret == AVERROR(EINVAL))
-    {
-        av_log(NULL, AV_LOG_ERROR, "Codec not opened: recieved AVERROR(EINVAL)\n");
-        return -1;
-    }
-    if (fret < 0) {
-        av_log(NULL, AV_LOG_ERROR, "Error during decoding packet\n");
-        exit(EXIT_ERROR);
-    }
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(55, 34, 100)
-    av_log(NULL, AV_LOG_VERBOSE, "Got picture from frame pts=%"PRId64"\n", pFrame->pts);
-#else
-    av_log(NULL, AV_LOG_VERBOSE, "Got picture, Frame pkt_pts=%"PRId64"\n", pFrame->pkt_pts);
-#endif
-    return 0;
-}
-
 /**
- * @brief read packet and decode it into a frame
+ * @brief read packet(s) and decode them into a frame
  * @param pFormatCtx - input
  * @param pCodecCtx - input
  * @param pFrame - decoded video frame
  * @param video_index - input
- * @param pPts - on succes it is set to packet's pts
+ * @param pPts - on succes it is set to frame's pts (in stream's time_base)
  * @return >0 if can read packet(s) & decode a frame
  *          0 if end of file
  *         <0 if error
@@ -2013,15 +2092,14 @@ video_decode_next_frame(AVFormatContext *pFormatCtx,
     assert(pFrame);
     assert(pPts);
 
-    AVPacket*   pkt;
     AVStream*   pStream = pFormatCtx->streams[video_index];
-    int         fret;       //function return code
-    int         got_picture=0;
-    uint64_t    pkt_without_pic=0;
-    int         decoded_frame = 0;
-
-    static int    run = 0;               // # of times read_and_decode has been called for a file
-    static double avg_decoded_frame = 0; // average # of decoded frame
+    AVPacket*   pkt;
+    int         ret = -1;
+    int         fret;               // function return code
+    int         have_pkt = 0;       // pkt holds a packet which the decoder hasn't accepted yet
+    int         draining = 0;       // end of file reached; decoder is being flushed
+    uint64_t    pkt_without_pic = 0;
+    int64_t     last_pkt_pts = AV_NOPTS_VALUE;
 
     pkt = av_packet_alloc();
     if (!pkt)
@@ -2030,87 +2108,122 @@ video_decode_next_frame(AVFormatContext *pFormatCtx,
         return -1;
     }
 
-    while(got_picture == 0)
+    for(;;)
     {
-        /// read packet
-        do
+        /// is there a decoded frame waiting?
+        fret = avcodec_receive_frame(pCodecCtx, pFrame);
+
+        if (fret == 0)
         {
-            av_packet_unref(pkt);
-            fret = av_read_frame(pFormatCtx, pkt);
-            if(fret != 0)
+            // the pts of the frame itself; it's not the pts of the last packet read
+            // because the decoder can delay frames (B-frames, frame threads)
+            int64_t pts = pFrame->best_effort_timestamp;
+            if (pts == AV_NOPTS_VALUE)
+                pts = pFrame->pts;
+            if (pts == AV_NOPTS_VALUE)
+                pts = last_pkt_pts;
+
+            av_log(NULL, AV_LOG_VERBOSE, "Got picture from frame pts=%"PRId64", best_effort_timestamp=%"PRId64"\n",
+                pFrame->pts, pFrame->best_effort_timestamp);
+            av_log(NULL, AV_LOG_VERBOSE, "*****got picture, repeat_pict: %d%s, key_frame: %d, pict_type: %c\n",
+                pFrame->repeat_pict,(pFrame->repeat_pict > 0) ? "**r**" : "", is_key_frame(pFrame), av_get_picture_type_char(pFrame->pict_type));
+
+            dump_stream(pStream);
+            dump_codec_context(pCodecCtx);
+
+            *pPts = pts;
+            ret = 1;
+            break;
+        }
+
+        if (fret == AVERROR_EOF)            // decoder is completely flushed
+        {
+            ret = 0;
+            break;
+        }
+
+        if (fret == AVERROR(EINVAL))
+        {
+            av_log(NULL, AV_LOG_ERROR, "Codec not opened: recieved AVERROR(EINVAL)\n");
+            break;
+        }
+
+        // corrupted data is ignored; we just continue with the next packets
+        if (fret != AVERROR(EAGAIN) && fret != AVERROR_INVALIDDATA)
+        {
+            av_log(NULL, AV_LOG_ERROR, "Error during decoding packet - %s\n", get_error_text(fret));
+            break;
+        }
+
+        /// the decoder needs more data
+        if (draining)       // no more data available
+        {
+            ret = 0;
+            break;
+        }
+
+        if (!have_pkt)
+        {
+            int rret;
+            do
             {
-                av_log(NULL, AV_LOG_VERBOSE, "av_read_frame returned %d - considering as the end of file\n", fret);
-                av_log(NULL, AV_LOG_ERROR, "Error reading from video file\n");
-                return 0;
+                av_packet_unref(pkt);
+                rret = av_read_frame(pFormatCtx, pkt);
+            } while(rret >= 0 && pkt->stream_index != video_index);
+
+            if (rret < 0)
+            {
+                if (rret == AVERROR_EOF)
+                    av_log(NULL, AV_LOG_VERBOSE, "av_read_frame returned AVERROR_EOF - end of file\n");
+                else
+                    av_log(NULL, AV_LOG_ERROR, "Error reading from video file: %s\n", get_error_text(rret));
+
+                // flush the decoder; it may still hold some frames
+                if (avcodec_send_packet(pCodecCtx, NULL) < 0)
+                {
+                    ret = 0;
+                    break;
+                }
+                draining = 1;
+                continue;
             }
-        } while(pkt->stream_index != video_index);
+
+            have_pkt = 1;
+            dump_packet(pkt, pStream);
+
+            // pts of the last packet is used when the frame has no pts
+            last_pkt_pts = pkt->pts;
+        }
+
+        /// send packet to the decoder
+        fret = avcodec_send_packet(pCodecCtx, pkt);
+
+        if (fret == AVERROR(EAGAIN))        // decoder is full; read its frames first, keep the packet
+            continue;
+
+        have_pkt = 0;
+        av_packet_unref(pkt);
+
+        // ignore invalid packets and continue
+        if (fret < 0 && fret != AVERROR_INVALIDDATA && fret != AVERROR(EPERM))
+        {
+            av_log(NULL, AV_LOG_ERROR, "Error sending a packet for decoding - %s\n", get_error_text(fret));
+            break;
+        }
 
         pkt_without_pic++;
 
-        dump_packet(pkt, pStream);
+        if(pkt_without_pic%50 == 0)
+            av_log(NULL, AV_LOG_INFO, "  no picture in %"PRId64" packets\n", pkt_without_pic);
 
-        // Save global pts to be stored in pFrame in first call
-        av_log(NULL, AV_LOG_VERBOSE, "*saving gb_video_pkt_pts: %"PRId64"\n", pkt->pts);
-        gb_video_pkt_pts = pkt->pts;
-
-        /// try to decode packet
-        fret = get_frame_from_packet(pCodecCtx, pkt, pFrame);
-
-        // need more video packet(s)
-        if(fret == AVERROR(EAGAIN))
-        {
-            if(pkt_without_pic%50 == 0)
-                av_log(NULL, AV_LOG_INFO, "  no picture in %"PRId64" packets\n", pkt_without_pic);
-
-            if (pkt_without_pic >= MAX_PACKETS_WITHOUT_PICTURE) {
-                av_log(NULL, AV_LOG_ERROR, "  * av_read_frame couldn't decode picture in %d packets\n", MAX_PACKETS_WITHOUT_PICTURE);
-                av_packet_unref(pkt);
-                av_packet_free(&pkt);
-                return -1;
-            }
-            continue;
+        if (pkt_without_pic >= MAX_PACKETS_WITHOUT_PICTURE) {
+            av_log(NULL, AV_LOG_ERROR, "  * av_read_frame couldn't decode picture in %d packets\n", MAX_PACKETS_WITHOUT_PICTURE);
+            break;
         }
+    }  // end of for
 
-        /// decoded frame
-        if(fret == 0)
-        {
-            got_picture=1;
-            pkt_without_pic=0;
-            decoded_frame++;
-
-            av_log(NULL, AV_LOG_VERBOSE, "*get_videoframe got frame: key_frame: %d, pict_type: %c\n",
-                           is_key_frame(pFrame), av_get_picture_type_char(pFrame->pict_type));
-
-            if (0 == decoded_frame%200) {
-                av_log(NULL, AV_LOG_INFO, "  picture not decoded in %d frames\n", decoded_frame);
-            }
-        }
-        // error decoding packet
-        else
-        {
-            av_packet_unref(pkt);
-            av_packet_free(&pkt);
-            return -1;
-        }
-    }  // end of while
-
-    av_packet_unref(pkt);
-    av_packet_free(&pkt);
-
-    run++;
-    avg_decoded_frame = (avg_decoded_frame*(run-1) + decoded_frame) / run;
-
-
-    av_log(NULL, AV_LOG_VERBOSE, "*****got picture, repeat_pict: %d%s, key_frame: %d, pict_type: %c\n",
-        pFrame->repeat_pict,(pFrame->repeat_pict > 0) ? "**r**" : "", is_key_frame(pFrame), av_get_picture_type_char(pFrame->pict_type));
-
-
-
-    dump_stream(pStream);
-    dump_codec_context(pCodecCtx);
-
-    *pPts = gb_video_pkt_pts;
-    return 1;
+    av_packet_free(&pkt);       // also unrefs it
+    return ret;
 }
 
 
@@ -2150,8 +2263,17 @@ double guess_duration(AVFormatContext *pFormatCtx, int index,
 
 //    if (pStream->codec->bit_rate > 0 && file_size > 0) {
 //        guess = 0.9 * file_size / (pStream->codec->bit_rate / 8);
+    // some files have no duration in the container but have it in the stream
+    if (pStream->duration != AV_NOPTS_VALUE && pStream->duration > 0) {
+        guess = pStream->duration * av_q2d(pStream->time_base);
+        if (guess > 0) {
+            av_log(NULL, AV_LOG_ERROR, "  ** duration is unknown: %.2f; using stream's duration: %.2f s\n", duration, guess);
+            return guess;
+        }
+    }
+
     if (pCodecCtx->bit_rate > 0 && file_size > 0) {
-        guess = 0.9 * file_size / (pCodecCtx->bit_rate / 8);
+        guess = 0.9 * file_size / ((double) pCodecCtx->bit_rate / 8);
         if (guess > 0) {
             av_log(NULL, AV_LOG_ERROR, "  ** duration is unknown: %.2f; guessing: %.2f s from bit_rate\n", duration, guess);
             return guess;
@@ -2257,23 +2379,27 @@ by inserting a unique string before suffix.
 if unum is != 0, it'll be used
 returns the unique number
 */
-int make_unique_name(char *name, char *suffix, int unum)
+int make_unique_name(char *name, size_t name_size, const char *suffix, int unum)
 {
     // tmpnam() in mingw always return names which start with \ -- unuseable.
     // so we'll use random number instead.
 
-    char unique[FILENAME_MAX];
+    char unique[32];
     if (unum == 0) {
         unum = rand();
     }
-    sprintf(unique, "_%d", unum);
+    snprintf(unique, sizeof(unique), "_%d", unum);
 
     char *found = strlaststr(name, suffix);
     if (NULL == found || found == name) {
-        strcat(name, unique); // this shouldn't happen
+        // this shouldn't happen
+        strncat(name, unique, name_size - strlen(name) - 1);
     } else {
-        strcat(unique, found);
-        strcpy(found, unique);
+        char *tail = strdup(found);     // the suffix; name has no room for both
+        if (NULL != tail) {
+            snprintf(found, name_size - (found - name), "%s%s", unique, tail);
+            free(tail);
+        }
     }
     return unum;
 }
@@ -2336,9 +2462,17 @@ void rotate_geometry(int *w, int *h, int angle)
     }
 }
 
+/*
+ * rotate the image by angle degrees (only 90, -90 and 180 are supported);
+ * destroys ip and returns the rotated image. If it can't be rotated
+ * ip is returned unchanged
+ */
 gdImagePtr rotate_gdImage(gdImagePtr ip, int angle)
 {
-    if(angle == 0)
+    if(ip == NULL || angle == 0)
+        return ip;
+
+    if(angle != 90 && angle != -90 && angle != 180 && angle != -180)
         return ip;
 
     int win = gdImageSX(ip);
@@ -2352,6 +2486,8 @@ gdImagePtr rotate_gdImage(gdImagePtr ip, int angle)
     }
 
     gdImagePtr ipr = gdImageCreateTrueColor(wout, hout);
+    if(ipr == NULL)
+        return ip;
 
     int i,j;
 
@@ -2361,17 +2497,14 @@ gdImagePtr rotate_gdImage(gdImagePtr ip, int angle)
             {
                 case -180:
                 case +180:
-                    gdImageSetPixel(ipr, wout-i, hout-j, gdImageGetPixel(ip, i, j));
+                    gdImageSetPixel(ipr, wout-1-i, hout-1-j, gdImageGetPixel(ip, i, j));
                     break;
                 case   90:
-                    gdImageSetPixel(ipr, j,      hout-i, gdImageGetPixel(ip, i, j));
+                    gdImageSetPixel(ipr, j,        hout-1-i, gdImageGetPixel(ip, i, j));
                     break;
                 case  -90:
-                    gdImageSetPixel(ipr, wout-j, i,      gdImageGetPixel(ip, i, j));
+                    gdImageSetPixel(ipr, wout-1-j, i,        gdImageGetPixel(ip, i, j));
                     break;
-                default:
-                    gdImageDestroy(ipr);
-                    return ip;
             }
 
     gdImageDestroy(ip);
@@ -2380,8 +2513,11 @@ gdImagePtr rotate_gdImage(gdImagePtr ip, int angle)
 
 /*
  * Find and extract album art / cover image
+ * returns  1 if the cover was saved
+ *          0 if there is no cover art
+ *         -1 if saving failed
  */
-void
+int
 save_cover_image(AVFormatContext *s, const char* cover_filename)
 {
     int cover_stream_idx = -1;
@@ -2400,24 +2536,33 @@ save_cover_image(AVFormatContext *s, const char* cover_filename)
 
     if(cover_stream_idx > -1)
     {
-        AVPacket pkt = s->streams[cover_stream_idx]->attached_pic;
+        const AVPacket *pkt = &s->streams[cover_stream_idx]->attached_pic;
 
-        if(pkt.data && pkt.size > 0)
+        if(pkt->data && pkt->size > 0)
         {
             av_log(NULL, AV_LOG_VERBOSE, "Found cover art in stream index %d.%s", cover_stream_idx, NEWLINE);
 
-            FILE* image_file = fopen(cover_filename, "wb");
+            int ret = 1;
+            FILE* image_file = fopen_utf8(cover_filename, "wb");
             if(image_file)
             {
-                fwrite(pkt.data, pkt.size, 1, image_file);
-                fclose(image_file);
+                if(fwrite(pkt->data, pkt->size, 1, image_file) != 1)
+                    ret = -1;
+                if(fclose(image_file) != 0)
+                    ret = -1;
+                if(ret < 0)
+                    av_log(NULL, AV_LOG_ERROR, "Error writting to file \"%s\"!%s", cover_filename, NEWLINE);
+                return ret;
             }
             else
                 av_log(NULL, AV_LOG_ERROR, "Error opening file \"%s\" for writting!%s", cover_filename, NEWLINE);
+
+            return -1;
         }
     }
-    else
-        av_log(NULL, AV_LOG_VERBOSE, "No cover art found.%s", NEWLINE);
+
+    av_log(NULL, AV_LOG_VERBOSE, "No cover art found.%s", NEWLINE);
+    return 0;
 }
 
 void
@@ -2427,7 +2572,7 @@ calculate_thumbnail(
         int req_rows,
         int src_width,
         int src_height,
-        int duration,
+        double duration,
         thumbnail *tn
 )
 {
@@ -2466,6 +2611,10 @@ calculate_thumbnail(
     tn->center_gap = (tn->img_width - gb_g_gap*(tn->column+1) - tn->shot_width_out * tn->column) / 2.0;
 }
 
+/*
+ * on return tn->column == 0 if the shots can't be made as high as required (-h)
+ * even in a single column
+ */
 void
 reduce_shots_to_fit_in(
     int req_step,
@@ -2473,7 +2622,7 @@ reduce_shots_to_fit_in(
     int req_cols,
     int src_width,
     int src_height,
-    int duration,
+    double duration,
     thumbnail *tn
 )
 {
@@ -2487,7 +2636,7 @@ reduce_shots_to_fit_in(
     tn->shot_height_out = -99999;
 
     // reduce # of columns to meet required height
-    while (tn->shot_height_out < gb_h_height && reduced_columns > 0 && tn->shot_width_out != src_width) {
+    while (tn->shot_height_out < gb_h_height && reduced_columns > 1 && tn->shot_width_out != src_width) {
         reduced_columns--;
 
         calculate_thumbnail(
@@ -2501,12 +2650,18 @@ reduce_shots_to_fit_in(
         );
     }
 
+    // even a single column is not enough
+    if (tn->shot_height_out < gb_h_height && tn->shot_width_out != src_width) {
+        tn->column = 0;
+        return;
+    }
+
     // reduce # of rows if movie is too short
     if (tn->step_t <= 0 &&
         tn->column > 0 &&
         tn->row > 1)
     {
-        int reduced_rows = (int)((double)(duration-1) /(double)reduced_columns);
+        int reduced_rows = (int)((duration-1) /(double)reduced_columns);
 
         if(reduced_rows == 0)
             reduced_rows = 1;
@@ -2523,6 +2678,71 @@ reduce_shots_to_fit_in(
             tn
         );
     }
+}
+
+/*
+ * remove a file whose name is utf-8 encoded; returns 0 if success
+ */
+static int unlink_utf8(const char *filename)
+{
+#if defined(WIN32) && defined(_UNICODE)
+    wchar_t filename_w[FILENAME_MAX];
+    if (0 == UTF8_2_WC(filename_w, filename, FILENAME_MAX))
+        return -1;
+    return _wremove(filename_w);
+#else
+    return remove(filename);
+#endif
+}
+
+/*
+ * Tell swscale how the YUV frame is encoded (BT.601, BT.709, ...) and which
+ * range it uses. Without this swscale assumes BT.601 for everything and
+ * the colors of the HD movies are off. Frames which don't say anything keep the
+ * swscale's defaults.
+ */
+static void sws_set_frame_colorspace(struct SwsContext *ctx, const AVFrame *frame)
+{
+    int cs;
+    switch (frame->colorspace) {
+    case AVCOL_SPC_BT709:       cs = SWS_CS_ITU709;     break;
+    case AVCOL_SPC_FCC:         cs = SWS_CS_FCC;        break;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:   cs = SWS_CS_ITU601;     break;
+    case AVCOL_SPC_SMPTE240M:   cs = SWS_CS_SMPTE240M;  break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:   cs = SWS_CS_BT2020;     break;
+    default:
+        return;
+    }
+
+    int *inv_table, *table;
+    int src_range, dst_range, brightness, contrast, saturation;
+    if (sws_getColorspaceDetails(ctx, &inv_table, &src_range, &table, &dst_range,
+            &brightness, &contrast, &saturation) < 0)
+        return;     // e.g. the source isn't YUV
+
+    if (AVCOL_RANGE_MPEG == frame->color_range)
+        src_range = 0;
+    else if (AVCOL_RANGE_JPEG == frame->color_range)
+        src_range = 1;
+
+    sws_setColorspaceDetails(ctx, sws_getCoefficients(cs), src_range, table, dst_range,
+        brightness, contrast, saturation);
+}
+
+/*
+ * name of an individual shot: the name of the output file with its suffix (-o)
+ * replaced by e.g. "_t_00_01_02_00003.jpg"
+ * returns 0 if the name fits into dst
+ */
+static int individual_shot_filename(char *dst, size_t dst_size, char *out_filename,
+    char type, const char *time_str, int idx, const char *extension)
+{
+    char *suffix = strlaststr(out_filename, gb_o_suffix);
+    size_t base_len = (NULL != suffix && suffix != out_filename) ? (size_t)(suffix - out_filename) : strlen(out_filename);
+    int n = snprintf(dst, dst_size, "%.*s_%c_%s_%05d%s", (int)base_len, out_filename, type, time_str, idx, extension);
+    return (n < 0 || (size_t)n >= dst_size) ? -1 : 0;
 }
 
 /*
@@ -2546,23 +2766,29 @@ make_thumbnail(char *file)
     thumbnail tn; // thumbnail data & info
     thumb_new(&tn);
 
-    pSprite sprite = NULL;
-
     gdImagePtr thumbShadowIm=NULL;
 
     //int nb_shots = 0; // # of decoded shots (stat purposes)
 
     /* these are checked during cleaning up, must be NULL if not used */
+    pSprite sprite = NULL;
+    char *all_text = NULL;
     AVFormatContext *pFormatCtx = NULL;
     AVCodecContext *pCodecCtx = NULL;
     AVFrame *pFrame = NULL;
     AVFrame *pFrameRGB = NULL;
+    AVFrame *filt_frame = NULL;         // output of the filter graph
+    AVFrame *filt_scratch = NULL;
+    AVFilterGraph *filter_graph = NULL;
     uint8_t *rgb_buffer = NULL;
     struct SwsContext *pSwsCtx = NULL;
     tn.out_ip = NULL;
     //FILE *out_fp = NULL;
     FILE *info_fp = NULL;
     gdImagePtr ip = NULL;
+    gdImagePtr edge_ip = NULL;
+    int background = 0;                 // color of the background of the output image
+    int info_text_padding = 0;
     const char *codec_color_primaries = NULL;
     int filter_color_primaries_match = 1;
 
@@ -2576,11 +2802,12 @@ make_thumbnail(char *file)
         char *extpos;
         char *filenamestartpos = NULL;
         char filenamebase[UTF8_FILENAME_SIZE] = {'\0',};
+        int ok;
 
         if (gb_O_outdir != NULL && strlen(gb_O_outdir) > 0) {
-            strcpy_va(filenamebase, 3, gb_O_outdir, FOLDER_SEPARATOR, path_2_file(file));
+            ok = (NULL != strcpy_va(filenamebase, sizeof(filenamebase), 3, gb_O_outdir, FOLDER_SEPARATOR, path_2_file(file)));
         } else {
-            strcpy(filenamebase, file);
+            ok = (NULL != strcpy_va(filenamebase, sizeof(filenamebase), 1, file));
         }
 
         filenamestartpos=path_2_file(filenamebase);
@@ -2592,34 +2819,37 @@ make_thumbnail(char *file)
             *extpos = '\0';
         }
 
-        if(gb_x_basename_custom)
+        if(ok && gb_x_basename_custom)
         {
+            size_t room = sizeof(filenamebase) - (filenamestartpos - filenamebase);
+
             if(extpos)
             {
                 char *extension = strdup(extpos);
-                strcpy_va(filenamestartpos, 2, gb_x_basename_custom, extension);
+                ok = (NULL != extension && NULL != strcpy_va(filenamestartpos, room, 2, gb_x_basename_custom, extension));
                 free(extension);
             }
             else
-                strcpy(filenamestartpos, gb_x_basename_custom);
+                ok = (NULL != strcpy_va(filenamestartpos, room, 1, gb_x_basename_custom));
         }
 
-        tn.filenamebase = (char*)malloc((strlen(filenamebase)+1) * sizeof(char));
-        strcpy(tn.filenamebase, filenamebase);
-
-        strcpy(tn.out_filename, filenamebase);
-        strcat(tn.out_filename, gb_o_suffix);
-
-        if (gb_N_suffix != NULL)
-        {
-            strcpy(tn.info_filename, filenamebase);
-            strcat(tn.info_filename, gb_N_suffix);
+        // all the names must fit; the suffixes are user defined
+        if(ok) {
+            ok = (NULL != (tn.filenamebase = strdup(filenamebase)));
+        }
+        if(ok) {
+            ok = (NULL != strcpy_va(tn.out_filename, sizeof(tn.out_filename), 2, filenamebase, gb_o_suffix));
+        }
+        if(ok && gb_N_suffix != NULL) {
+            ok = (NULL != strcpy_va(tn.info_filename, sizeof(tn.info_filename), 2, filenamebase, gb_N_suffix));
+        }
+        if(ok && gb__cover == 1) {
+            ok = (NULL != strcpy_va(tn.cover_filename, sizeof(tn.cover_filename), 2, filenamebase, gb__cover_suffix));
         }
 
-        if (gb__cover == 1)
-        {
-            strcpy(tn.cover_filename, filenamebase);
-            strcat(tn.cover_filename, gb__cover_suffix);
+        if(!ok) {
+            av_log(NULL, AV_LOG_ERROR, "\n%s: output file name of %s is too long\n", gb_argv0, file);
+            goto cleanup;
         }
     }
 
@@ -2642,11 +2872,11 @@ make_thumbnail(char *file)
     // we'll not overwrite and use a new name
     int unum = 0;
     if (is_reg_newer(tn.out_filename, gb_st_start)) {
-        unum = make_unique_name(tn.out_filename, gb_o_suffix, unum);
+        unum = make_unique_name(tn.out_filename, sizeof(tn.out_filename), gb_o_suffix, unum);
         av_log(NULL, AV_LOG_INFO, "%s: output file already exists. using: %s\n", gb_argv0, tn.out_filename);
     }
     if (NULL != gb_N_suffix && is_reg_newer(tn.info_filename, gb_st_start)) {
-        unum = make_unique_name(tn.info_filename, gb_N_suffix, unum);
+        unum = make_unique_name(tn.info_filename, sizeof(tn.info_filename), gb_N_suffix, unum);
         av_log(NULL, AV_LOG_INFO, "%s: info file already exists. using: %s\n", gb_argv0, tn.info_filename);
     }
     if (0 == gb_W_overwrite) { // dont overwrite mode
@@ -2661,23 +2891,9 @@ make_thumbnail(char *file)
             goto cleanup;
         }
     }
-#if defined(WIN32) && defined(_UNICODE)
-//    wchar_t out_filename_w[FILENAME_MAX];
-//    UTF8_2_WC(out_filename_w, tn.out_filename, FILENAME_MAX);
-    wchar_t info_filename_w[FILENAME_MAX];
-    UTF8_2_WC(info_filename_w, tn.info_filename, FILENAME_MAX);
-#else
-//    char *out_filename_w = tn.out_filename;
-    char *info_filename_w = tn.info_filename;
-#endif
-//    out_fp = _tfopen(out_filename_w, _TEXT("wb"));
-//    if (NULL == out_fp) {
-//        av_log(NULL, AV_LOG_ERROR, "\n%s: creating output image '%s' failed: %s\n", gb_argv0, tn.out_filename, strerror(errno));
-//        goto cleanup;
-//    }
     if (NULL != gb_N_suffix) {
         av_log(NULL, AV_LOG_INFO, "\nCreating info file %s\n", tn.info_filename);
-        info_fp = _tfopen(info_filename_w, _TEXT("wb"));
+        info_fp = fopen_utf8(tn.info_filename, "wb");
         if (NULL == info_fp) {
             av_log(NULL, AV_LOG_ERROR, "\n%s: creating info file '%s' failed: %s\n", gb_argv0, tn.info_filename, strerror(errno));
             goto cleanup;
@@ -2709,6 +2925,14 @@ make_thumbnail(char *file)
     int video_index = find_default_videostream_index(pFormatCtx, gb_S_select_video_stream);
     if (video_index == -1)
     {
+        // e.g. an audio file; there is nothing to make thumbnails from, but the cover art can be extracted
+        if(gb__cover && !gb_S_select_video_stream && save_cover_image(pFormatCtx, tn.cover_filename) > 0)
+        {
+            av_log(NULL, AV_LOG_INFO, "  no video stream; only the cover art was saved to %s%s", tn.cover_filename, NEWLINE);
+            return_code = 0;
+            goto cleanup;
+        }
+
         if(!gb_S_select_video_stream)
             av_log(NULL, AV_LOG_ERROR, "  couldn't find a video stream\n");
         else
@@ -2769,7 +2993,6 @@ make_thumbnail(char *file)
 
     AVFilterContext *buffersink_ctx = NULL;
     AVFilterContext *buffersrc_ctx = NULL;
-    AVFilterGraph *filter_graph = NULL;
 
     if(gb__filters)
     {
@@ -2780,50 +3003,60 @@ make_thumbnail(char *file)
 
         char args[512];
         int ret = 0;
+        int filters_ok = 0;
         const AVFilter *buffersrc  = avfilter_get_by_name("buffer");
         const AVFilter *buffersink = avfilter_get_by_name("buffersink");
         AVFilterInOut* inputs = avfilter_inout_alloc();
         AVFilterInOut* outputs = avfilter_inout_alloc();
         filter_graph = avfilter_graph_alloc();
+        filt_frame = av_frame_alloc();
+        filt_scratch = av_frame_alloc();
 
-        snprintf(args, sizeof(args),
-                "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
-                dec_ctx->width, dec_ctx->height, dec_ctx->pix_fmt,
-                time_base.num, time_base.den,
-                dec_ctx->sample_aspect_ratio.num, dec_ctx->sample_aspect_ratio.den);
+        if(buffersrc && buffersink && inputs && outputs && filter_graph && filt_frame && filt_scratch)
+        {
+            snprintf(args, sizeof(args),
+                    "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
+                    dec_ctx->width, dec_ctx->height, dec_ctx->pix_fmt,
+                    time_base.num, time_base.den,
+                    dec_ctx->sample_aspect_ratio.num, MAX(dec_ctx->sample_aspect_ratio.den, 1));
 
-        ret = avfilter_graph_create_filter(&buffersrc_ctx, buffersrc, "in",
-                                           args, NULL, filter_graph);
-        if (ret < 0) {
-            av_log(NULL, AV_LOG_ERROR, "Cannot create buffer source\n");
-            goto cleanup;
+            ret = avfilter_graph_create_filter(&buffersrc_ctx, buffersrc, "in",
+                                               args, NULL, filter_graph);
+            if (ret < 0) {
+                av_log(NULL, AV_LOG_ERROR, "Cannot create buffer source\n");
+            }
+            else if ((ret = avfilter_graph_create_filter(&buffersink_ctx, buffersink, "out",
+                                               NULL, NULL, filter_graph)) < 0) {
+                av_log(NULL, AV_LOG_ERROR, "Cannot create buffer sink\n");
+            }
+            else {
+                outputs->name       = av_strdup("in");
+                outputs->filter_ctx = buffersrc_ctx;
+                outputs->pad_idx    = 0;
+                outputs->next       = NULL;
+
+                inputs->name       = av_strdup("out");
+                inputs->filter_ctx = buffersink_ctx;
+                inputs->pad_idx    = 0;
+                inputs->next       = NULL;
+
+                if((ret = avfilter_graph_parse_ptr(filter_graph, gb__filters, &inputs, &outputs, NULL)) < 0)
+                    av_log(NULL, AV_LOG_ERROR, "  couldn't parse filters \"%s\": %s%s", gb__filters, get_error_text(ret), NEWLINE);
+                else if ((ret = avfilter_graph_config(filter_graph, NULL)) < 0)
+                    av_log(NULL, AV_LOG_ERROR, "  couldn't configure filters \"%s\": %s%s", gb__filters, get_error_text(ret), NEWLINE);
+                else
+                    filters_ok = 1;
+            }
         }
+        else
+            av_log(NULL, AV_LOG_ERROR, "  couldn't initialize filters%s", NEWLINE);
 
-        ret = avfilter_graph_create_filter(&buffersink_ctx, buffersink, "out",
-                                           NULL, NULL, filter_graph);
-        if (ret < 0) {
-            av_log(NULL, AV_LOG_ERROR, "Cannot create buffer sink\n");
-            goto cleanup;
-        }
-
-        outputs->name       = av_strdup("in");
-        outputs->filter_ctx = buffersrc_ctx;
-        outputs->pad_idx    = 0;
-        outputs->next       = NULL;
-
-        inputs->name       = av_strdup("out");
-        inputs->filter_ctx = buffersink_ctx;
-        inputs->pad_idx    = 0;
-        inputs->next       = NULL;
-
-        if(avfilter_graph_parse_ptr(filter_graph, gb__filters, &inputs, &outputs, NULL)<0)
-            goto cleanup;
-
-        if (avfilter_graph_config(filter_graph, NULL) < 0)
-            goto cleanup;
-
+        // the lists belong to us whether or not the parsing succeeded
         avfilter_inout_free(&inputs);
         avfilter_inout_free(&outputs);
+
+        if(!filters_ok)
+            goto cleanup;
 
         if(gb__filter_color_primaries)
             filter_color_primaries_match = av_match_list(codec_color_primaries, gb__filter_color_primaries, ',');
@@ -2948,9 +3181,9 @@ make_thumbnail(char *file)
     {
         int suggested_width, suggested_height;
         // guess new width and height to create thumbnails
-        suggested_width = ceil(gb_h_height * scaled_src_width_out/scaled_src_height_out + 2*(double)gb_g_gap);
+        suggested_width = ceil((double)gb_h_height * scaled_src_width_out/scaled_src_height_out + 2*(double)gb_g_gap);
         suggested_width+= suggested_width%2;
-        suggested_height = floor((gb_w_width - 2*gb_g_gap) * scaled_src_height_out/scaled_src_width_out);
+        suggested_height = floor((double)(gb_w_width - 2*gb_g_gap) * scaled_src_height_out/scaled_src_width_out);
         suggested_height-= suggested_height%2;
 
         av_log(NULL, AV_LOG_ERROR, "  thumbnail to small; increase image width to %d (-w) or decrease min. image height to %d (-h)%s" ,
@@ -2975,10 +3208,14 @@ make_thumbnail(char *file)
         av_log(NULL, AV_LOG_INFO, "  changing # of column to %d to meet minimum height of %d; see -h option\n", tn.column, gb_h_height);
     }
     if (gb_w_width > 0 && gb_w_width != tn.img_width) {
-        av_log(NULL, AV_LOG_INFO, "  changing width to %d to match movie's size (%dx%d)\n", tn.img_width, scaled_src_width, tn.column);
+        av_log(NULL, AV_LOG_INFO, "  changing width to %d to match movie's size (%dx%d)\n", tn.img_width, scaled_src_width, scaled_src_height);
     }
 
-    char *all_text = get_stream_info(pFormatCtx, file, 1, sample_aspect_ratio); // FIXME: using function's static buffer
+    all_text = get_stream_info(pFormatCtx, file, 1, sample_aspect_ratio);
+    if (NULL == all_text) {
+        av_log(NULL, AV_LOG_ERROR, "  out of memory\n");
+        goto cleanup;
+    }
 
     if (NULL != info_fp) {
         fprintf(info_fp, "%s%s", all_text, NEWLINE);
@@ -2987,7 +3224,6 @@ make_thumbnail(char *file)
         *all_text = '\0';
     }
 
-    int info_text_padding = 0;
 	int timestamp_text_padding = 0;
 	int turning_off_info_text = 0;
 
@@ -3013,7 +3249,7 @@ make_thumbnail(char *file)
 	}
 
     if (gb_T_text)
-        sprintf(all_text+strlen(all_text), "%s%s", NEWLINE, gb_T_text);
+        strcat_realloc(&all_text, "%s%s", NEWLINE, gb_T_text);
 
     if(gb_i_info)
 	{
@@ -3072,12 +3308,8 @@ make_thumbnail(char *file)
         goto cleanup;
     }
 
-    pSwsCtx = sws_getContext(pCodecCtx->width, pCodecCtx->height, pCodecCtx->pix_fmt,
-        tn.shot_width_in, tn.shot_height_in, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
-    if (NULL == pSwsCtx) {
-        av_log(NULL, AV_LOG_ERROR, "  sws_getContext failed\n");
-        goto cleanup;
-    }
+    // the scaler is (re)created for every frame as needed (sws_getCachedContext),
+    // since the filters can change the size and the format of the frames
 
     /* create the output image */
     tn.out_ip = gdImageCreateTrueColor(tn.img_width, tn.img_height);
@@ -3087,7 +3319,14 @@ make_thumbnail(char *file)
     }
 
     if(gb__webvtt)
-        sprite = sprite_create(gb_w_width, tn.shot_width_in, tn.shot_height_out, tn);
+    {
+        // size of the shot as it's added into the sprite, i.e. after the rotation
+        sprite = sprite_create(gb_w_width, tn.shot_width_out, tn.shot_height_out, tn);
+        if(NULL == sprite) {
+            av_log(NULL, AV_LOG_ERROR, "  couldn't create the sprite image for WebVTT\n");
+            goto cleanup;
+        }
+    }
 
 
     /* setting alpha blending is not needed, using default mode:
@@ -3100,7 +3339,7 @@ make_thumbnail(char *file)
 		//gdEffectMultiply	//overlay pixels with multiply effect, see gdLayerMultiply
     );
     */
-    int background = gdImageColorResolve(tn.out_ip, gb_k_bcolor.r, gb_k_bcolor.g, gb_k_bcolor.b);
+    background = gdImageColorResolve(tn.out_ip, gb_k_bcolor.r, gb_k_bcolor.g, gb_k_bcolor.b);
     gdImageFilledRectangle(tn.out_ip, 0, 0, tn.img_width, tn.img_height, background);
 
 	if(gb__transparent_bg)
@@ -3146,6 +3385,22 @@ make_thumbnail(char *file)
         av_log(NULL, AV_LOG_INFO, "  -B %.2f with non-seek mode will take some time.\n", gb_B_begin);
     }
 
+    // starting (again) from the first shot: forget the shots made so far.
+    // (the tiles are going to be made again, don't leave any of the old ones in the picture)
+    if (tn.tiles_nr > 0) {
+        int grid_top = (3 == gb_L_info_location || 4 == gb_L_info_location) ? tn.txt_height : 0;
+        gdImageFilledRectangle(tn.out_ip, 0, grid_top, tn.img_width, grid_top + tn.img_height - tn.txt_height, background);
+    }
+    tn.tiles_nr = 0;
+    if (NULL != sprite) {
+        sprite_destroy(sprite);
+        sprite = sprite_create(gb_w_width, tn.shot_width_out, tn.shot_height_out, tn);
+        if (NULL == sprite) {
+            av_log(NULL, AV_LOG_ERROR, "  couldn't create the sprite image for WebVTT\n");
+            goto cleanup;
+        }
+    }
+
     int evade_try = 0; // blank screen evasion index
     double avg_evade_try = 0; // average
     int direction = 0; // seek direction (seek flags)
@@ -3154,7 +3409,6 @@ make_thumbnail(char *file)
     thumb_nb = tn.row * tn.column; // thumb_nb = # of shots we need
     int64_t prevshot_pts = -1; // pts of previous good shot
     int64_t prevfound_pts = -1; // pts of previous decoding
-    gdImagePtr edge_ip = NULL; // edge image
 
     for (idx = 0; idx < thumb_nb; idx++) {
 
@@ -3199,7 +3453,15 @@ make_thumbnail(char *file)
 
             ret = video_decode_next_frame(pFormatCtx, pCodecCtx, pFrame, video_index, &found_pts);
             if (0 == ret) { // end of file
-                /*goto cleanup;         stops and writes no image */
+                if (0 == idx && 0 == gb_z_seek) {
+                    // nothing could be decoded after the seek (e.g. a very short movie with a single key frame):
+                    // decode it from the start
+                    av_log(NULL, AV_LOG_INFO, "  *** no frame after seeking to %s; switching to non-seek mode\n", time_tmp);
+                    av_seek_frame(pFormatCtx, video_index, 0, 0);
+                    avcodec_flush_buffers(pCodecCtx);
+                    seek_mode = 0;
+                    goto restart;
+                }
                 goto eof;               // write into image everything we have so far
             } else if (ret < 0) { // error
                 av_log(NULL, AV_LOG_ERROR, "  read&decode failed!\n");
@@ -3275,46 +3537,51 @@ make_thumbnail(char *file)
             goto skip_shot;
         }
 
+        // the frame used to make the shot: the decoded one or, with filters (--filters, --tonemap), the filtered one
+        const AVFrame *src_frame = pFrame;
+
         if(gb__filters && filter_color_primaries_match)
         {
             av_log(NULL, AV_LOG_VERBOSE, "Aplying filtergraph to the frame\n");
 
-            AVFrame *filt_frame = av_frame_alloc();
-
             /* push the decoded frame into the filtergraph */
-            if (av_buffersrc_add_frame_flags(buffersrc_ctx, pFrame, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0)
+            if ((ret = av_buffersrc_add_frame_flags(buffersrc_ctx, pFrame, AV_BUFFERSRC_FLAG_KEEP_REF)) >= 0)
             {
-                 /* pull filtered frames from the filtergraph */
-                 while (1) {
-                     int ret = av_buffersink_get_frame(buffersink_ctx, filt_frame);
-                     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
-                         break;
-                     if (ret >= 0)
-                     {
-                        av_frame_unref(pFrame);
-                        pFrame = filt_frame;
-                     }
-                     else
-                        av_log(NULL, AV_LOG_ERROR, "Error while reading the filtergraph\n");
-                 }
+                int filtered = 0;
 
-                struct SwsContext *pFilteredSwsCtx = sws_getContext(pCodecCtx->width, pCodecCtx->height, filt_frame->format,
-                    tn.shot_width_in, tn.shot_height_in, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
-
-                if (!pFilteredSwsCtx) {
-                    av_log(NULL, AV_LOG_ERROR, "  Filtered sws_getContext failed\n");
-                    goto cleanup;
+                /* pull filtered frames from the filtergraph; the last one is used */
+                while (1) {
+                    ret = av_buffersink_get_frame(buffersink_ctx, filt_scratch);
+                    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                        break;
+                    if (ret < 0) {
+                        av_log(NULL, AV_LOG_ERROR, "Error while reading the filtergraph: %s%s", get_error_text(ret), NEWLINE);
+                        break;
+                    }
+                    av_frame_unref(filt_frame);
+                    av_frame_move_ref(filt_frame, filt_scratch);
+                    filtered = 1;
                 }
 
-                sws_freeContext(pSwsCtx);
-                pSwsCtx = pFilteredSwsCtx;
+                if (filtered)
+                    src_frame = filt_frame;
+                else
+                    av_log(NULL, AV_LOG_WARNING, "  the filters returned no frame; using the unfiltered one%s", NEWLINE);
             }
             else
-                av_log(NULL, AV_LOG_ERROR, "Error while feeding the filtergraph\n");
+                av_log(NULL, AV_LOG_ERROR, "Error while feeding the filtergraph: %s%s", get_error_text(ret), NEWLINE);
         }
 
         /* convert to AV_PIX_FMT_RGB24 & resize */
-        int height_of_the_output_slice = sws_scale(pSwsCtx, (const uint8_t* const*)pFrame->data, pFrame->linesize, 0, pCodecCtx->height,
+        pSwsCtx = sws_getCachedContext(pSwsCtx, src_frame->width, src_frame->height, src_frame->format,
+            tn.shot_width_in, tn.shot_height_in, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+        if (NULL == pSwsCtx) {
+            av_log(NULL, AV_LOG_ERROR, "  sws_getCachedContext failed\n");
+            goto cleanup;
+        }
+        sws_set_frame_colorspace(pSwsCtx, src_frame);
+
+        int height_of_the_output_slice = sws_scale(pSwsCtx, (const uint8_t* const*)src_frame->data, src_frame->linesize, 0, src_frame->height,
             pFrameRGB->data, pFrameRGB->linesize);
         if(height_of_the_output_slice <= 0)
         {
@@ -3330,7 +3597,8 @@ make_thumbnail(char *file)
         /* if blank screen, try again */
         // FIXME: make sure this'll work when step is small
         // FIXME: make sure each shot wont get repeated
-        double blank = blank_frame(pFrameRGB, tn.shot_width_out, tn.shot_height_out);
+        // pFrameRGB holds the shot before the rotation
+        double blank = blank_frame(pFrameRGB, tn.shot_width_in, tn.shot_height_in);
         // only do edge when blank detection doesn't work
         float edge[EDGE_PARTS] = {1,1,1,1,1,1}; // FIXME: change this if EDGE_PARTS is changed
         if (evade_step > 0 && blank <= gb_b_blank && gb_D_edge > 0) {
@@ -3382,8 +3650,8 @@ make_thumbnail(char *file)
             edge_ip = NULL;
         }
 
-        if (gb__webvtt)
-            sprite_add_shot(sprite, ip, found_pts);
+        if (NULL != sprite)     // the times of the WebVTT cues start at 0, like the player's
+            sprite_add_shot(sprite, ip, MAX(found_pts - start_time_tb, 0));
 
         /* timestamping */
         // FIXME: this frame might not actually be at the requested position. is pts correct?
@@ -3395,12 +3663,12 @@ make_thumbnail(char *file)
                 gb_L_time_location, 0, time_str, 1, gb_F_ts_shadow, timestamp_text_padding, &fcStrFlagsTimestamp);
             if (NULL != str_ret) {
                 av_log(NULL, AV_LOG_ERROR, "  %s; font problem? see -f or -F option\n", str_ret);
-                goto cleanup; // LEAK: ip, edge_ip
+                goto cleanup;
             }
             /* stamp idx & blank & edge for debugging */
             if (gb_v_verbose > 0) {
-                char idx_str[1000]; // FIXME
-                sprintf(idx_str, "idx: %d, blank: %.2f\n%.6f  %.6f\n%.6f  %.6f\n%.6f  %.6f",
+                char idx_str[1000];
+                snprintf(idx_str, sizeof(idx_str),"idx: %d, blank: %.2f\n%.6f  %.6f\n%.6f  %.6f\n%.6f  %.6f",
                     idx, blank, edge[0], edge[1], edge[2], edge[3], edge[4], edge[5]);
                 image_string(ip, gb_f_fontname, COLOR_WHITE, gb_F_ts_font_size, 2, 0, idx_str, 1, COLOR_BLACK, 0, &fcStrFlagsTimestamp);
             }
@@ -3411,27 +3679,25 @@ make_thumbnail(char *file)
             TIME_STR time_str;
             format_time(calc_time(found_pts, pStream->time_base, start_time), time_str, '_');
 
-            char individual_filename[UTF8_FILENAME_SIZE]; // FIXME
-            strcpy(individual_filename, tn.out_filename);
-            char *suffix = strstr(individual_filename, gb_o_suffix);
-            assert(NULL != suffix);
+            char individual_filename[UTF8_FILENAME_SIZE];
 
             if(gb_I_individual_thumbnail)
             {
-                sprintf(suffix, "_t_%s_%05d%s", time_str, idx, image_extension);
-                if (save_image(ip, individual_filename) != 0)
+                if (0 != individual_shot_filename(individual_filename, sizeof(individual_filename), tn.out_filename, 't', time_str, idx, image_extension))
+                    av_log(NULL, AV_LOG_ERROR, "  name of the individual shot #%05d is too long\n", idx);
+                else if (save_image(ip, individual_filename) != 0)
                     av_log(NULL, AV_LOG_ERROR, "  saving individual shot #%05d to %s failed\n", idx, individual_filename);
             }
 
             if(gb_I_individual_original)
             {
-                sprintf(suffix, "_o_%s_%05d%s", time_str, idx, image_extension);
-
-                if(save_AVFrame(pFrame,
-                        pCodecCtx->width, pCodecCtx->height,
-                        pCodecCtx->pix_fmt,
+                if (0 != individual_shot_filename(individual_filename, sizeof(individual_filename), tn.out_filename, 'o', time_str, idx, image_extension))
+                    av_log(NULL, AV_LOG_ERROR, "  name of the individual shot #%05d is too long\n", idx);
+                else if(save_AVFrame(src_frame,
+                        src_frame->width, src_frame->height,
+                        (enum AVPixelFormat) src_frame->format,
                         individual_filename,
-                        pCodecCtx->width, pCodecCtx->height
+                        src_frame->width, src_frame->height
                 ) != 0)
                     av_log(NULL, AV_LOG_ERROR, "  saving individual shot #%05d to %s failed\n", idx, individual_filename);
             }
@@ -3463,60 +3729,72 @@ make_thumbnail(char *file)
     }
     av_log(NULL, AV_LOG_VERBOSE, "  *** avg_evade_try: %.2f\n", avg_evade_try); // DEBUG
 
+  eof: ;
+    // the shots which were made are in the grid and in the sprite
+    int vtt_failed = 0;
     sprite_flush(sprite);
-    sprite_export_vtt(sprite);
+    if (NULL != sprite && 0 != sprite_export_vtt(sprite))
+        vtt_failed = 1;
 
     if (gb_I_individual_ignore_grid) {
-        return_code = 0;
+        return_code = vtt_failed ? 1 : 0;
         goto cleanup;
     }
 
-  eof: ;
+    if (NULL == tn.out_ip || tn.tiles_nr <= 0) {
+        av_log(NULL, AV_LOG_ERROR, "  no shots were made; no output image%s", NEWLINE);
+        goto cleanup;
+    }
+
     /* crop if we dont get enough shots */
-    int cropp_needed = 0;
-    const int created_rows = ceil((double)idx / tn.column);
-    int skipped_rows = tn.row - created_rows;
-    if (skipped_rows == tn.row) {
-        av_log(NULL, AV_LOG_ERROR, "  all rows're skipped?\n");
-        goto cleanup;
+    {
+        const int created_rows = (tn.tiles_nr + tn.column - 1) / tn.column;
+        const int created_cols = (1 == created_rows) ? tn.tiles_nr : tn.column; // only the last row can be incomplete
+
+        if (created_rows != tn.row || created_cols != tn.column) {
+            // every row and column has its gap
+            const int cropped_width  = tn.img_width  - (tn.column - created_cols) * (tn.shot_width_out  + gb_g_gap);
+            const int cropped_height = tn.img_height - (tn.row    - created_rows) * (tn.shot_height_out + gb_g_gap);
+            const int info_at_top = (3 == gb_L_info_location || 4 == gb_L_info_location);
+            const int grid_y = info_at_top ? tn.txt_height : 0;
+
+            gdImagePtr cropped_ip = gdImageCreateTrueColor(cropped_width, cropped_height);
+            if (NULL == cropped_ip) {
+                av_log(NULL, AV_LOG_WARNING, "  gdImageCreateTrueColor failed: width %d, height %d; the image is not cropped%s",
+                    cropped_width, cropped_height, NEWLINE);
+            } else {
+                gdImageFilledRectangle(cropped_ip, 0, 0, cropped_width, cropped_height, background);
+                if (gb__transparent_bg)
+                    gdImageColorTransparent(cropped_ip, background);
+
+                // the shots...
+                gdImageCopy(cropped_ip, tn.out_ip, 0, grid_y, 0, grid_y, cropped_width, cropped_height - tn.txt_height);
+                gdImageDestroy(tn.out_ip);
+                tn.out_ip = cropped_ip;
+
+                // ...and the text, which is placed relative to the (new) size of the image
+                if (gb_i_info && NULL != all_text && strlen(all_text) > 0) {
+                    char *str_ret = image_string(tn.out_ip,
+                        gb_f_fontname, gb_F_info_color, gb_F_info_font_size,
+                        gb_L_info_location, gb_g_gap, all_text, 0, COLOR_WHITE, info_text_padding, &fcStrFlagsInfotext);
+                    if (NULL != str_ret)
+                        av_log(NULL, AV_LOG_WARNING, "  %s; font problem? see -f option\n", str_ret);
+                }
+
+                tn.img_width  = cropped_width;
+                tn.img_height = cropped_height;
+                tn.column = created_cols;
+                tn.row    = created_rows;
+
+                av_log(NULL, AV_LOG_INFO, "  changing # of tiles to %dx%d because of skipped shots; total size: %dx%d\n",
+                    tn.column, tn.row, tn.img_width, tn.img_height);
+            }
+        }
     }
-    if (0 != skipped_rows) {
-        int cropped_height = tn.img_height - skipped_rows*tn.shot_height_out;
-
-		tn.img_height = cropped_height;
-		tn.row = created_rows;
-		cropp_needed = 1;
-    }
-
-	if(created_rows == 1)
-	{
-		const int created_cols = idx;
-
-		if(created_cols < tn.column)
-		{
-			int cropped_width = tn.img_width - (tn.column-created_cols)*tn.shot_width_out;
-
-            tn.img_width = cropped_width;
-            tn.column = created_cols;
-            cropp_needed = 1;
-		}
-	}
-
-	if(cropp_needed == 1)
-	{
-		tn.out_ip = crop_image(tn.out_ip, tn.img_width, tn.img_height);
-
-		av_log(NULL, AV_LOG_INFO, "  changing # of tiles to %dx%d because of skipped shots; total size: %dx%d\n",
-			tn.column,
-			tn.row,
-			tn.img_width,
-			tn.img_height
-		);
-	}
 
     /* save output image */
-    if(save_image(tn.out_ip, tn.out_filename) == 0)
-        tn.out_saved  = 1;
+    if (0 == save_image(tn.out_ip, tn.out_filename))
+        tn.out_saved = 1;
     else
         goto cleanup;
 
@@ -3524,11 +3802,10 @@ make_thumbnail(char *file)
     gettimeofday(&tfinish, NULL); // calendar time; effected by load & io & etc.
     double diff_time = (tfinish.tv_sec + tfinish.tv_usec/1000000.0) - (tstart.tv_sec + tstart.tv_usec/1000000.0);
     // previous version reported # of decoded shots/s; now we report the # of final shots/s
-    //av_log(NULL, AV_LOG_INFO, "  avg. %.2f shots/s; output file: %s\n", nb_shots / diff_time, tn.out_filename);
     av_log(NULL, AV_LOG_INFO, "  %.2f s, %.2f shots/s; output: %s\n",
-        diff_time, (tn.idx + 1) / diff_time, tn.out_filename);
+        diff_time, tn.tiles_nr / MAX(diff_time, 0.001), tn.out_filename);
 
-    if(tn.tiles_nr == (tn.row * tn.column))
+    if(tn.tiles_nr == (tn.row * tn.column) && !vtt_failed)
         return_code = 0;        // everything is fine
     else
         return_code = 1;        // warning - some images are missing
@@ -3536,27 +3813,33 @@ make_thumbnail(char *file)
   cleanup:
     if (NULL != ip)
         gdImageDestroy(ip);
+    if (NULL != edge_ip)
+        gdImageDestroy(edge_ip);
     if (NULL != thumbShadowIm)
         gdImageDestroy(thumbShadowIm);
     if (NULL != tn.out_ip)
         gdImageDestroy(tn.out_ip);
+    sprite_destroy(sprite);
 
     if (NULL != info_fp) {
         fclose(info_fp);
+        // no picture, no info file
         if (gb_I_individual_ignore_grid == 0 && 1 != tn.out_saved) {
-            _tunlink(info_filename_w);
+            unlink_utf8(tn.info_filename);
         }
     }
 
     sws_freeContext(pSwsCtx);
 
-    // Free the video frame
-    if (NULL != rgb_buffer)
-        av_free(rgb_buffer);
-    if (NULL != pFrameRGB)
-        av_free(pFrameRGB);
-    if (NULL != pFrame)
-        av_free(pFrame);
+    // Free the video frames & the filters
+    av_freep(&rgb_buffer);
+    av_frame_free(&pFrameRGB);
+    av_frame_free(&pFrame);
+    av_frame_free(&filt_frame);
+    av_frame_free(&filt_scratch);
+    avfilter_graph_free(&filter_graph);
+
+    free(all_text);
 
     // Close the codec
     if (NULL != pCodecCtx) {
@@ -3683,7 +3966,10 @@ int process_dir(char *dir, int current_depth)
 #endif
 
         char child_utf8[UTF8_FILENAME_SIZE];
-        strcpy_va(child_utf8, 3, dir, FOLDER_SEPARATOR, d_name_utf8);
+        if (NULL == strcpy_va(child_utf8, sizeof(child_utf8), 3, dir, FOLDER_SEPARATOR, d_name_utf8)) {
+            av_log(NULL, AV_LOG_ERROR, "\n%s: path of '%s' is too long; omitted\n", dir, d_name_utf8);
+            continue;
+        }
 
         if (1 != is_dir(child_utf8) && 1 != check_extension(child_utf8)) {
             continue;
@@ -3713,7 +3999,8 @@ int process_dir(char *dir, int current_depth)
         v[cnt++] = vnew;
         //av_log(NULL, AV_LOG_INFO, "process_dir added: %s\n", v[cnt-1]); // DEBUG
     }
-    qsort(v, cnt, sizeof(*v), myalphasort);
+    if (cnt > 1)
+        qsort(v, cnt, sizeof(*v), myalphasort);
 
     /* process dirs & files */
     return_code = process_loop(cnt, v, current_depth);
@@ -3745,8 +4032,17 @@ int process_loop(int n, char **files, int current_depth)
 
         if (is_dir(files[i])) { // directory
             //av_log(NULL, AV_LOG_INFO, "process_loop: %s is a DIR\n", files[i]); // DEBUG
-            if(process_dir(files[i], current_depth) == 0)
+            switch (process_dir(files[i], current_depth)) {
+            case EXIT_SUCCESS:
                 files_done++;
+                break;
+            case EXIT_WARNING:
+                files_done++;
+                files_uncomplete++;
+                break;
+            default:
+                break;
+            }
         } else { // not a directory
 
             switch (make_thumbnail(files[i])) {
@@ -3842,10 +4138,11 @@ int get_location_opt(char c, char *optarg)
     if (NULL == token) {
         goto cleanup;
     }
-    gb_L_info_location = strtod(token, &tailptr);
-    if ('\0' != *tailptr) { // error
+    long location = strtol(token, &tailptr, 10);
+    if (tailptr == token || '\0' != *tailptr || location < 1 || location > 4) { // error; 1-4: the corners
         goto cleanup;
     }
+    gb_L_info_location = (int) location;
 
     // time stamp location
     token = strtok (NULL, delim);
@@ -3853,10 +4150,11 @@ int get_location_opt(char c, char *optarg)
         ret = 0; // time stamp format is optional
         goto cleanup;
     }
-    gb_L_time_location = strtod(token, &tailptr);
-    if ('\0' != *tailptr) { // error
+    location = strtol(token, &tailptr, 10);
+    if (tailptr == token || '\0' != *tailptr || location < 1 || location > 4) { // error
         goto cleanup;
     }
+    gb_L_time_location = (int) location;
 
     ret = 0;
 
@@ -4016,9 +4314,14 @@ get_opt_for_I_arg(char *optarg)
 int get_int_opt(char *c, int *opt, char *optarg, int sign)
 {
     char *tailptr;
-    int ret = strtol(optarg, &tailptr, 10);
-    if ('\0' != *tailptr) { // error
+    errno = 0;
+    long ret = strtol(optarg, &tailptr, 10);
+    if (tailptr == optarg || '\0' != *tailptr) { // error
         av_log(NULL, AV_LOG_ERROR, "%s: argument for option -%s is invalid at '%s'\n", gb_argv0, c, tailptr);
+        return 1;
+    }
+    if (ERANGE == errno || ret > INT_MAX || ret < INT_MIN) {
+        av_log(NULL, AV_LOG_ERROR, "%s: argument for option -%s is out of range\n", gb_argv0, c);
         return 1;
     }
     if (sign > 0 && ret <= 0) {
@@ -4028,15 +4331,16 @@ int get_int_opt(char *c, int *opt, char *optarg, int sign)
         av_log(NULL, AV_LOG_ERROR, "%s: argument for option -%s must be >= 0\n", gb_argv0, c);
         return 1;
     }
-    *opt = ret;
+    *opt = (int) ret;
     return 0;
 }
 
 int get_double_opt(char c, double *opt, char *optarg, double sign)
 {
     char *tailptr;
+    errno = 0;
     double ret = strtod(optarg, &tailptr);
-    if ('\0' != *tailptr) { // error
+    if (tailptr == optarg || '\0' != *tailptr || !isfinite(ret)) { // error
         av_log(NULL, AV_LOG_ERROR, "%s: argument for option -%c is invalid at '%s'\n", gb_argv0, c, tailptr);
         return 1;
     }

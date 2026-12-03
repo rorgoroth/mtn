@@ -14,7 +14,7 @@ ENABLE_WEBP=1
 
 KERNELNAME=$(shell uname -s)
 OSNAME=$(shell uname -o)
-CFLAGS=-W -Wall $(USER_CFLAGS)
+CFLAGS=-W -Wall -D_FILE_OFFSET_BITS=64 $(USER_CFLAGS)
 OUT=../bin
 LIBSDIR=../lib
 
@@ -42,7 +42,7 @@ ifeq ($(ENABLE_AVIF),1)
     CFLAGS+=-DMTN_WITH_AVIF
 endif
 
-LIBS+=-lavcodec -lavformat -lavcodec -lswscale -lavutil -lavfilter -lgd -lm
+LIBS+=-lavcodec -lavformat -lswscale -lavutil -lavfilter -lgd -lm
 S_INCPATH=-I$(LIBSDIR)/FFmpeg -I$(LIBSDIR)/libgd/src
 S_LIBS= -static-libgcc -static \
 	$(LIBSDIR)/FFmpeg/libswscale/libswscale.a \
@@ -64,6 +64,10 @@ outdir:
 static: mtn.c outdir
 	$(CC) -o $(OUT)/mtn mtn.c $(S_INCPATH) $(CFLAGS) $(S_LIBS) -DMTN_STATIC
 
+# build with the address & undefined behavior sanitizers; handy for finding bugs
+asan: mtn.c outdir
+	$(CC) -o $(OUT)/mtn mtn.c $(INCPATH) $(CFLAGS) -W -Wall -Wextra -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(LIBS)
+
 debug: mtn.c outdir
 	$(CC) -o $(OUT)/mtn mtn.c $(INCPATH) $(CFLAGS) -W -Wall -g -DDEBUG $(LIBS)
 
@@ -72,6 +76,8 @@ clean:
 
 distclean:
 	rm -rf $(OUT)
+
+.PHONY: outdir static debug asan clean distclean rebuild rebuild_static test_bin test static_test install uninstall
 
 rebuild:  clean mtn
 rebuild_static: clean static

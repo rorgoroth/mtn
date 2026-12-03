@@ -1,3 +1,19 @@
+version 4.0.0 	2026/12/03
+- fix crashes and memory errors: stack overflow with long file names, division by zero with --vtt -w 0,
+  out of bounds read with an invalid --tonemap value, NULL write with -e "", unterminated strings in
+  output file names, buffer overflows in path building
+- fix memory leaks (stream info text, filter graph, frames, sprites, file handles)
+- fix movies shorter than a few seconds (the duration was truncated to whole seconds)
+- fix video decoding: use receive-first decoding loop and drain the decoder at the end of the file
+- timestamps are taken from the decoded frames; WebVTT times start at 0
+- fix rotation of shots (the first row/column was black) and the size of the rotated shots
+- fix blank frame detection (the blue-component difference was compared with itself)
+- fix cropping when shots are skipped: gaps are taken into account and the info text is kept
+- fix --cover for files without video; -Ii no longer writes the grid when the end of the file is reached early
+- colors of the shots follow the color space (BT.601/709/2020) and range of the movie
+- check numeric options and -L arguments; always use the decimal point regardless of the locale
+- Makefile: add asan target, .PHONY, 64 bit file offsets
+
 version 3.5.0 	2024/02/21
 - add filtering and tonemaping (--filters, --filter-color-primaries, --tonemap)
 - add -x switch to change output filename
@@ -97,7 +113,7 @@ version 2.45 2008/06/28
   (requested by RACER LUPINE (racerlupine)).
 - fix issues with flv files. it should work now. (bug reported by: dragonbook)
 - prefer average bitrate calculated from file_size/duration
-- remove [PAR DAR] from ffmpeg's avcodec_string. this might produce an 
+- remove [PAR DAR] from ffmpeg's avcodec_string. this might produce an
   extra space char after video size information.
 - skip non key packets when a key frame is difficult to find.
   this seems to help a lot for files with vorbis audio and files with
@@ -109,14 +125,14 @@ version 2.44 2007/12/05
 
 version 2.43 2007/11/19
 - add -W option for dont overwrite files
-- fix a bug when a video cant get decoded if we dont decode the first frame, 
+- fix a bug when a video cant get decoded if we dont decode the first frame,
   particularly with mpeg1 files. bug reported by: swmaherl, jake_o
 - a small change to edge detection
 - skip non reference frames -- speed up for files which cant seek accurately
 
 version 2.42 2007/11/15
 - version number is bumped to 2.42. hope that'll sound better. hahahaha.
-  also, i am running out of ideas so updates will be infrequent. helps, 
+  also, i am running out of ideas so updates will be infrequent. helps,
   comments, patches, or feature requests are welcomed. :)
 - add -F option to format font color & size
 - add -L option to change locations of text
@@ -129,7 +145,7 @@ version 0.61 2007/09/06
 - add unicode filename support in windows! console output doesn't work though.
   you might want to change the font if the default doesn't work.
 - thai quick fix is removed because it's not needed anymore
-- add edge detection (-D option)! doesn't work very well if movies have poor 
+- add edge detection (-D option)! doesn't work very well if movies have poor
   quility or borders.
 - ignore negative start_time; is this ok?
 - change default minimum height to 150 (-h 150)
@@ -142,7 +158,7 @@ version 0.60 2007/08/22
 - add more usage in windows
 - fix -O option with trailing \ in windows
 - convert all tabs in source code to spaces
-- use -mms-bitfields -mcpu=pentium -march=i386 gcc options in windows 
+- use -mms-bitfields -mcpu=pentium -march=i386 gcc options in windows
   according to http://gnuwin32.sourceforge.net/compile.html
 
 version 0.59 2007/08/18
